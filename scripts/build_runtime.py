@@ -9,7 +9,7 @@ import tempfile
 import time
 
 PROFILE = {
-    'CARGO_PROFILE_RELEASE_LTO': 'off',
+    'CARGO_PROFILE_RELEASE_LTO': 'thin',
     'CARGO_PROFILE_RELEASE_CODEGEN_UNITS': '16',
     # Compiler diagnostics keep source locations; CI test binaries need no PDB/DWARF.
     'CARGO_PROFILE_DEV_DEBUG': '0',
@@ -33,7 +33,7 @@ def environment(root, platform, revision=None):
 
 def policy(platform):
     return {'cargoJobs': min(os.cpu_count() or 1, 4 if platform == 'windows' else 3),
-            'releaseLto': 'off', 'releaseCodegenUnits': 16,
+            'releaseLto': 'thin', 'releaseCodegenUnits': 16,
             'ciDebugSymbols': False, 'incremental': False,
             'localPackagesRestoredFromCache': False}
 

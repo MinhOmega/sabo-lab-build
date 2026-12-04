@@ -126,6 +126,94 @@ class SignedReleaseTests(unittest.TestCase):
    self.assertNotIn('build',json.loads(other_overlay.read_text(encoding='utf-8')))
    signed.disable_duplicate_frontend_build(other_overlay,root/'missing-tauri.conf.json')
    self.assertNotIn('build',json.loads(other_overlay.read_text(encoding='utf-8')))
+ def test_release_policy_keeps_thin_lto_and_default_nsis_compression(self):
+  platform='windows' if signed.os.name=='nt' else 'macos';seen_overlay={};seen_envs=[]
+  with tempfile.TemporaryDirectory() as d:
+   root=pathlib.Path(d);desktop=root/'source/apps/desktop';desktop.mkdir(parents=True)
+   (root/'request.json').write_text(json.dumps({'sourceCommit':'a'*40,'repository':'MinhOmega/sabo-lab-next'}))
+   (desktop/'package.json').write_text('{"version":"0.8.3"}')
+   overlay=root/'updater-config.json'
+   direct=root/'release-overlay.json'
+   direct.write_text(json.dumps({'bundle':{'createUpdaterArtifacts':True},'plugins':{'updater':{'pubkey':'fixture-pub'}}}),encoding='utf-8')
+   signed.apply_verify_nsis_zlib(direct,False,'windows')
+   self.assertEqual(json.loads(direct.read_text(encoding='utf-8')),{'bundle':{'createUpdaterArtifacts':True},'plugins':{'updater':{'pubkey':'fixture-pub'}}})
+   signed.apply_verify_nsis_zlib(root/'missing-overlay.json',True,'windows')
+   self.assertFalse((root/'missing-overlay.json').exists())
+   if platform=='macos':
+    bundle=root/'target/aarch64-apple-darwin/release/bundle/macos';(bundle/'Sabo Lab.app').mkdir(parents=True)
+    artifact=bundle/'Sabo Lab.app.tar.gz'
+   else:
+    bundle=root/'target/x86_64-pc-windows-msvc/release/bundle/nsis';bundle.mkdir(parents=True)
+    artifact=bundle/'Sabo Lab_0.8.3_x64-setup.exe'
+   artifact.write_bytes(b'app')
+   pathlib.Path(str(artifact)+'.sig').write_text(base64.b64encode(b'untrusted comment: x\nsig\ntrusted comment: timestamp:1 file:x version:0.8.3\nsig\n').decode())
+   def run(args,**kwargs):
+    seen_envs.append(kwargs['env'])
+    if 'scripts/prepare-app-release.py' in args:
+     overlay.write_text(json.dumps({'bundle':{'createUpdaterArtifacts':True},'plugins':{'updater':{'pubkey':'fixture-pub'}}}),encoding='utf-8')
+    if 'tauri' in args:
+     seen_overlay.update(json.loads(overlay.read_text(encoding='utf-8')))
+    return types.SimpleNamespace(returncode=0)
+   @contextlib.contextmanager
+   def keychain(log):yield 'A'*40
+   with mock.patch.object(signed.build_runtime,'execute',side_effect=run),mock.patch.object(signed.macos_signing,'keychain',side_effect=keychain),mock.patch.object(signed.macos_signing,'verify',return_value={'ok':True}),mock.patch.dict(signed.os.environ,{'TAURI_SIGNING_PRIVATE_KEY':'fixture-key'}):
+    signed.run_build(root,platform,verification=False)
+   status=json.loads((root/'private-output/build-info.json').read_text(encoding='utf-8'))
+   self.assertEqual(status['buildPolicy']['releaseLto'],'thin')
+   self.assertTrue(all(e['CARGO_PROFILE_RELEASE_LTO']=='thin' for e in seen_envs))
+   self.assertNotIn('windows',seen_overlay['bundle'])
+   self.assertEqual(seen_overlay['bundle'],{'createUpdaterArtifacts':True})
+   self.assertEqual(seen_overlay['plugins'],{'updater':{'pubkey':'fixture-pub'}})
+ def test_verify_policy_uses_thin_lto_and_applies_nsis_zlib_only_for_windows(self):
+  platform='windows' if signed.os.name=='nt' else 'macos';seen_overlay={};seen_envs=[]
+  with tempfile.TemporaryDirectory() as d:
+   root=pathlib.Path(d);desktop=root/'source/apps/desktop';desktop.mkdir(parents=True)
+   (root/'request.json').write_text(json.dumps({'sourceCommit':'a'*40,'repository':'MinhOmega/sabo-lab-next'}))
+   (desktop/'package.json').write_text('{"version":"0.8.3"}')
+   win_overlay=root/'win-verify-overlay.json'
+   win_overlay.write_text(json.dumps({'bundle':{'createUpdaterArtifacts':True},'plugins':{'updater':{'pubkey':'fixture-pub'}}}),encoding='utf-8')
+   signed.apply_verify_nsis_zlib(win_overlay,True,'windows')
+   win_data=json.loads(win_overlay.read_text(encoding='utf-8'))
+   self.assertEqual(win_data['bundle']['windows']['nsis']['compression'],'zlib')
+   self.assertTrue(win_data['bundle']['createUpdaterArtifacts'])
+   self.assertEqual(win_data['plugins'],{'updater':{'pubkey':'fixture-pub'}})
+   preset_overlay=root/'preset-overlay.json'
+   preset_overlay.write_text(json.dumps({'bundle':{'windows':{'nsis':{'compression':'lzma'}}}}),encoding='utf-8')
+   signed.apply_verify_nsis_zlib(preset_overlay,True,'windows')
+   self.assertEqual(json.loads(preset_overlay.read_text(encoding='utf-8'))['bundle']['windows']['nsis']['compression'],'lzma')
+   mac_overlay=root/'mac-verify-overlay.json'
+   mac_overlay.write_text(json.dumps({'bundle':{'createUpdaterArtifacts':True},'plugins':{'updater':{'pubkey':'fixture-pub'}}}),encoding='utf-8')
+   signed.apply_verify_nsis_zlib(mac_overlay,True,'macos')
+   self.assertEqual(json.loads(mac_overlay.read_text(encoding='utf-8')),{'bundle':{'createUpdaterArtifacts':True},'plugins':{'updater':{'pubkey':'fixture-pub'}}})
+   overlay=root/'updater-config.json'
+   if platform=='macos':
+    bundle=root/'target/aarch64-apple-darwin/release/bundle/macos';(bundle/'Sabo Lab.app').mkdir(parents=True)
+    artifact=bundle/'Sabo Lab.app.tar.gz'
+   else:
+    bundle=root/'target/x86_64-pc-windows-msvc/release/bundle/nsis';bundle.mkdir(parents=True)
+    artifact=bundle/'Sabo Lab_0.8.3_x64-setup.exe'
+   artifact.write_bytes(b'app')
+   pathlib.Path(str(artifact)+'.sig').write_text(base64.b64encode(b'untrusted comment: x\nsig\ntrusted comment: timestamp:1 file:x version:0.8.3\nsig\n').decode())
+   def run(args,**kwargs):
+    seen_envs.append(kwargs['env'])
+    if 'scripts/prepare-app-release.py' in args:
+     overlay.write_text(json.dumps({'bundle':{'createUpdaterArtifacts':True},'plugins':{'updater':{'pubkey':'fixture-pub'}}}),encoding='utf-8')
+    if 'tauri' in args:
+     seen_overlay.update(json.loads(overlay.read_text(encoding='utf-8')))
+    return types.SimpleNamespace(returncode=0)
+   @contextlib.contextmanager
+   def keychain(log):yield 'A'*40
+   with mock.patch.object(signed.build_runtime,'execute',side_effect=run),mock.patch.object(signed.macos_signing,'keychain',side_effect=keychain),mock.patch.object(signed.macos_signing,'verify',return_value={'ok':True}),mock.patch.dict(signed.os.environ,{'TAURI_SIGNING_PRIVATE_KEY':'fixture-key','GITHUB_RUN_ID':'88'}):
+    signed.run_build(root,platform,verification=True,mode='full')
+   status=json.loads((root/'private-output/build-info.json').read_text(encoding='utf-8'))
+   self.assertEqual(status['buildPolicy']['releaseLto'],'thin')
+   self.assertTrue(all(e['CARGO_PROFILE_RELEASE_LTO']=='thin' for e in seen_envs))
+   self.assertTrue(seen_overlay['bundle']['createUpdaterArtifacts'])
+   self.assertEqual(seen_overlay['plugins'],{'updater':{'pubkey':'fixture-pub'}})
+   if platform=='windows':
+    self.assertEqual(seen_overlay['bundle']['windows']['nsis']['compression'],'zlib')
+   else:
+    self.assertNotIn('windows',seen_overlay['bundle'])
  def test_parallel_stages_flush_captured_output_even_on_unexpected_error(self):
   with tempfile.TemporaryDirectory() as d:
    log_path=pathlib.Path(d)/'build-detail.txt'

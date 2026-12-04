@@ -16,10 +16,10 @@ class RuntimeTests(unittest.TestCase):
    w=runtime.environment(pathlib.Path('/tmp/owned'),'windows','a'*40);m=runtime.environment(pathlib.Path('/tmp/owned'),'macos')
    self.assertEqual(w['CARGO_BUILD_JOBS'],'4');self.assertEqual(m['CARGO_BUILD_JOBS'],'3')
    for key in ('GH_TOKEN','SABO_PRIVATE_REPO_TOKEN','TAURI_SIGNING_PRIVATE_KEY','SABO_FAKE_AGENT','SABO_AGENT_SCRIPT'):self.assertNotIn(key,w)
-   self.assertEqual(w['CARGO_PROFILE_RELEASE_LTO'],'off');self.assertEqual(w['CARGO_PROFILE_RELEASE_CODEGEN_UNITS'],'16')
+   self.assertEqual(w['CARGO_PROFILE_RELEASE_LTO'],'thin');self.assertEqual(w['CARGO_PROFILE_RELEASE_CODEGEN_UNITS'],'16')
    self.assertEqual(w['SABO_BUILD_REVISION'],'a'*40)
    self.assertEqual(runtime.policy('windows')['cargoJobs'],4);self.assertEqual(runtime.policy('macos')['cargoJobs'],3)
-   self.assertEqual(runtime.policy('windows')['releaseLto'],'off');self.assertEqual(runtime.policy('macos')['releaseLto'],'off')
+   self.assertEqual(runtime.policy('windows')['releaseLto'],'thin');self.assertEqual(runtime.policy('macos')['releaseLto'],'thin')
  def test_stage_never_passes_aggregate_log_handle_to_compiler(self):
   log=io.BytesIO()
   def run(args,**kw):
