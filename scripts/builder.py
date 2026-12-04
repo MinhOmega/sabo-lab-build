@@ -13,6 +13,8 @@ RECOVERED = {
  'reference/csharp-recovered/AI.Auto.Resources.frida-server-16.1.4-android-x86',
  'reference/csharp-recovered/AI.Auto.Code.Frida.v2.FridaScript.js',
 }
+# A root Cargo workspace makes every `cargo --locked --manifest-path crates/<x>` resolve these.
+ROOT_MANIFESTS = ('Cargo.toml', 'Cargo.lock')
 class SafeError(Exception): pass
 class NoRedirect(urllib.request.HTTPRedirectHandler):
  def redirect_request(self, req, fp, code, msg, headers, newurl): return None
@@ -62,6 +64,8 @@ def valid_archive_path(name, root):
  if not parts or '\\' in name or any(p in ('..', '') or ':' in p for p in parts) or name.startswith('/') or parts[0] != root: raise SafeError('Unsafe archive entry.')
  return '/'.join(parts[1:])
 
+def shipped_root_files(): return set(ROOT_MANIFESTS) | {'README.md', '.gitignore'}
+
 def unpack(archive, target):
  if target.exists(): raise SafeError('Source destination already exists.')
  with tarfile.open(archive, 'r:gz') as tar:
@@ -71,7 +75,7 @@ def unpack(archive, target):
   target.mkdir(parents=True)
   for item in members:
    rel = valid_archive_path(item.name, root)
-   selected = rel.startswith(ALLOWED_PREFIXES) or rel in RECOVERED or rel in ('README.md','.gitignore')
+   selected = rel.startswith(ALLOWED_PREFIXES) or rel in RECOVERED or rel in ROOT_MANIFESTS or rel in ('README.md','.gitignore')
    if not selected or item.isdir(): continue
    if not item.isfile() or item.size<0: raise SafeError('Source archive contains a link or unsupported entry.')
    total += item.size
