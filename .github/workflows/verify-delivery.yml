@@ -47,6 +47,11 @@ jobs:
         run: python -B -m unittest discover -s tests
       - name: Prepare ephemeral build directory
         run: python -c 'import os; p=os.path.join(os.environ["RUNNER_TEMP"],"sabo-signed-"+os.environ["BUILD_PLATFORM"]); open(os.environ["GITHUB_ENV"],"a",encoding="utf-8").write("PRIVATE_BUILD_ROOT="+p+"\n")'
+      - name: Exclude ephemeral build directory from Defender real-time scan
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          try { Add-MpPreference -ExclusionPath $env:PRIVATE_BUILD_ROOT -ErrorAction Stop } catch { Write-Host 'Defender exclusion skipped.' }
       - name: Fetch pinned private source
         env:
           SABO_PRIVATE_REPO_TOKEN: ${{ secrets.SABO_PRIVATE_REPO_TOKEN }}

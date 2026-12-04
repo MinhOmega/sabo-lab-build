@@ -6,6 +6,7 @@ No source tree, workspace crate output, bundle, signing file or credentials are
 restored. Misses/corruption are cold builds, not a reason to weaken validation.
 """
 import argparse
+import concurrent.futures
 import datetime
 import gzip
 import hashlib
@@ -300,26 +301,75 @@ def restore(root, config):
                 not isinstance(data.get('parts'), list) or not 1 <= len(data['parts']) <= part_limit(config) or
                 not isinstance(data.get('archiveBytes'), int) or not 0 < data['archiveBytes'] <= archive_limit(config)):
             raise builder.SafeError('CACHE_MANIFEST_POLICY')
+        limit = archive_limit(config)
+        part_specs = []
+        planned_size = 0
+        for index, part in enumerate(data['parts']):
+            name = f'deps-{index:02d}.part'
+            asset = assets.get(name)
+            if (not isinstance(part, dict) or part.get('name') != name or not asset
+                    or type(part.get('bytes')) is not int or not 0 < part['bytes'] <= PART_SIZE
+                    or part.get('bytes') != asset.get('size')
+                    or not isinstance(part.get('sha256'), str)
+                    or not re.fullmatch('[0-9a-f]{64}', part['sha256'])):
+                raise builder.SafeError('CACHE_PART_POLICY')
+            planned_size += part['bytes']
+            if planned_size > limit:
+                raise builder.SafeError('CACHE_COMPRESSED_LIMIT')
+            part_specs.append((index, part, asset, work / name))
         archive = work / 'deps.tar.gz'
         size = 0
-        with archive.open('xb') as output:
-            for index, part in enumerate(data['parts']):
-                name = f'deps-{index:02d}.part'
-                asset = assets.get(name)
-                if (part.get('name') != name or not asset or part.get('bytes') != asset.get('size')
-                        or not re.fullmatch('[0-9a-f]{64}', part.get('sha256', ''))):
-                    raise builder.SafeError('CACHE_PART_POLICY')
-                path = work / name
-                digest = download_asset(asset, path, PART_SIZE)
-                if digest != part['sha256']:
-                    raise builder.SafeError('CACHE_PART_DIGEST')
-                size += path.stat().st_size
-                if size > archive_limit(config):
-                    raise builder.SafeError('CACHE_COMPRESSED_LIMIT')
-                with path.open('rb') as stream:
-                    shutil.copyfileobj(stream, output)
-                path.unlink()
-        if size != data.get('archiveBytes') or sha256(archive) != data.get('archiveSha256'):
+        archive_digest = hashlib.sha256()
+        max_workers = min(4, len(part_specs))
+
+        def fetch_part(spec):
+            _, part, asset, path = spec
+            digest = download_asset(asset, path, PART_SIZE)
+            if digest != part['sha256']:
+                raise builder.SafeError('CACHE_PART_DIGEST')
+            return path
+
+        try:
+            with archive.open('xb') as output, concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+                pending = {}
+                ready = {}
+                next_submit = 0
+                next_flush = 0
+                while next_flush < len(part_specs):
+                    while next_submit < len(part_specs) and len(pending) + len(ready) < max_workers:
+                        spec = part_specs[next_submit]
+                        pending[pool.submit(fetch_part, spec)] = spec[0]
+                        next_submit += 1
+                    done, _ = concurrent.futures.wait(pending, return_when=concurrent.futures.FIRST_COMPLETED)
+                    first_error = None
+                    for future in done:
+                        index = pending.pop(future)
+                        try:
+                            ready[index] = future.result()
+                        except Exception as error:
+                            if first_error is None:
+                                first_error = error
+                    if first_error is not None:
+                        for remaining in pending:
+                            remaining.cancel()
+                        raise first_error
+                    while next_flush in ready:
+                        path = ready.pop(next_flush)
+                        size += path.stat().st_size
+                        if size > limit:
+                            for remaining in pending:
+                                remaining.cancel()
+                            raise builder.SafeError('CACHE_COMPRESSED_LIMIT')
+                        with path.open('rb') as stream:
+                            while block := stream.read(1024 * 1024):
+                                output.write(block)
+                                archive_digest.update(block)
+                        path.unlink()
+                        next_flush += 1
+        finally:
+            for _, _, _, path in part_specs:
+                path.unlink(missing_ok=True)
+        if size != data.get('archiveBytes') or archive_digest.hexdigest() != data.get('archiveSha256'):
             raise builder.SafeError('CACHE_ARCHIVE_DIGEST')
         stage = work / 'expanded'
         count, total = extract(archive, stage, config)

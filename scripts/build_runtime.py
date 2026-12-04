@@ -9,7 +9,7 @@ import tempfile
 import time
 
 PROFILE = {
-    'CARGO_PROFILE_RELEASE_LTO': 'thin',
+    'CARGO_PROFILE_RELEASE_LTO': 'off',
     'CARGO_PROFILE_RELEASE_CODEGEN_UNITS': '16',
     # Compiler diagnostics keep source locations; CI test binaries need no PDB/DWARF.
     'CARGO_PROFILE_DEV_DEBUG': '0',
@@ -20,7 +20,7 @@ PROFILE = {
 def environment(root, platform, revision=None):
     env = {k: v for k, v in os.environ.items()
            if not any(s in k.upper() for s in ('TOKEN', 'SECRET', 'PASSWORD', 'SIGNING_PRIVATE', 'P12', 'CERTIFICATE'))}
-    jobs = min(os.cpu_count() or 1, 3 if platform == 'windows' else 2)
+    jobs = min(os.cpu_count() or 1, 4 if platform == 'windows' else 3)
     env.update(PROFILE, CARGO_TARGET_DIR=str(root / 'target'),
                CARGO_HOME=str(root / 'cargo-home'), CARGO_INCREMENTAL='0',
                CARGO_BUILD_JOBS=str(max(1, jobs)), PYTHONUTF8='1')
@@ -32,8 +32,8 @@ def environment(root, platform, revision=None):
 
 
 def policy(platform):
-    return {'cargoJobs': min(os.cpu_count() or 1, 3 if platform == 'windows' else 2),
-            'releaseLto': 'thin', 'releaseCodegenUnits': 16,
+    return {'cargoJobs': min(os.cpu_count() or 1, 4 if platform == 'windows' else 3),
+            'releaseLto': 'off', 'releaseCodegenUnits': 16,
             'ciDebugSymbols': False, 'incremental': False,
             'localPackagesRestoredFromCache': False}
 

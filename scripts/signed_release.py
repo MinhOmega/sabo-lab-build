@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Signed binary releases; private source and diagnostics stay in private repo."""
-import argparse, base64, contextlib, datetime, hashlib, json, os, pathlib, re, shutil, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
+import argparse, base64, concurrent.futures, contextlib, datetime, hashlib, json, os, pathlib, re, shutil, subprocess, sys, tempfile, time, urllib.error, urllib.parse, urllib.request
 import builder
 import build_runtime
 import macos_signing
@@ -58,6 +58,42 @@ def run_bundle_stage(args,cwd,env,log,log_path,index):
  if retries:stage['transientRetries']=retries
  return stage
 
+def disable_duplicate_frontend_build(overlay,tauri_conf):
+ if not overlay.is_file() or not tauri_conf.is_file():return
+ conf=json.loads(tauri_conf.read_text(encoding='utf-8'))
+ if not isinstance(conf,dict) or not isinstance(conf.get('build'),dict) or conf['build'].get('beforeBuildCommand')!='npm run build':return
+ data=json.loads(overlay.read_text(encoding='utf-8'))
+ build_cfg=data.setdefault('build',{})
+ if isinstance(build_cfg,dict) and 'beforeBuildCommand' not in build_cfg:
+  build_cfg['beforeBuildCommand']=''
+  builder.save_json(overlay,data)
+
+def run_parallel_stages(pair,env,log):
+ with contextlib.ExitStack() as stack:
+  buffers=[stack.enter_context(tempfile.TemporaryFile()) for _ in pair]
+  for idx,_,_,_ in pair:
+   print('Private signed validation/build stage %d is running.'%idx,flush=True)
+  stages=[None]*len(pair)
+  try:
+   with concurrent.futures.ThreadPoolExecutor(max_workers=len(pair)) as pool:
+    futures=[pool.submit(build_runtime.run_stage,args,cwd,env.copy(),buf,5400,label) for (_,cwd,args,label),buf in zip(pair,buffers)]
+    first_error=None
+    for pos,future in enumerate(futures):
+     try:stages[pos]=future.result()
+     except Exception as error:
+      if first_error is None:first_error=error
+    if first_error is not None:raise first_error
+  finally:
+   for (idx,_,_,_),stage,buf in zip(pair,stages,buffers):
+    buf.seek(0,os.SEEK_END)
+    if stage is None and buf.tell()==0:continue
+    log.write(('\nSTAGE %d\n'%idx).encode())
+    buf.seek(0)
+    shutil.copyfileobj(buf,log,1024*1024)
+    log.flush()
+    if stage is not None:print('Private stage %d completed in %.1fs.'%(idx,stage['durationSeconds']),flush=True)
+  return stages
+
 def run_build(root,platform,verification=False,mode='full'):
  target,bundle,_,pattern,suffix=TARGETS[platform]
  if mode not in MODES or (mode=='quick' and not verification):raise builder.SafeError('Invalid build mode.')
@@ -88,13 +124,24 @@ def run_build(root,platform,verification=False,mode='full'):
  if mode=='quick':steps=steps[:STAGE_NAMES.index('signed-package')]
  failed=None
  with (out/'build-detail.txt').open('wb') as log:
-  for index,(cwd,args) in enumerate(steps,1):
+  i=0
+  while i<len(steps):
+   if STAGE_NAMES[i]=='frontend-tests' and i+1<len(steps) and STAGE_NAMES[i+1]=='python-tests':
+    pair=[(i+1,steps[i][0],steps[i][1],STAGE_NAMES[i]),(i+2,steps[i+1][0],steps[i+1][1],STAGE_NAMES[i+1])]
+    stages=run_parallel_stages(pair,env,log)
+    status['stages'].extend(stages)
+    if not stages[0]['success']:failed=i+1;break
+    if not stages[1]['success']:failed=i+2;break
+    i+=2
+    continue
+   index=i+1;cwd,args=steps[i]
    print('Private signed validation/build stage %d is running.'%index,flush=True)
    child=env.copy()
    if STAGE_NAMES[index-1]=='signed-package':
     private=os.environ.get('TAURI_SIGNING_PRIVATE_KEY','')
     if not private:raise builder.SafeError('Missing updater signing key.')
     child.update(TAURI_SIGNING_PRIVATE_KEY=private,TAURI_SIGNING_PRIVATE_KEY_PASSWORD=os.environ.get('TAURI_SIGNING_PRIVATE_KEY_PASSWORD',''))
+    disable_duplicate_frontend_build(overlay,desktop/'src-tauri/tauri.conf.json')
    log.write(('\nSTAGE %d\n'%index).encode());log.flush()
    with contextlib.ExitStack() as signing:
     if platform=='macos' and STAGE_NAMES[index-1]=='signed-package':
@@ -112,6 +159,7 @@ def run_build(root,platform,verification=False,mode='full'):
      diagnostic=build_runtime.run_stage([sys.executable,str(probe),str(root/'target')],source,env,log,45,'windows-loader-probe')
      status['loaderProbe']=diagnostic
     break
+   i+=1
   if failed is None and mode=='quick':status.update(status='success',updaterSigned=False)
   elif failed is None and platform=='macos':
    apps=list((root/'target'/target/'release/bundle/macos').glob('*.app'))

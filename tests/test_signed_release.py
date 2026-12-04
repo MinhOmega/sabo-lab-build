@@ -1,4 +1,4 @@
-import importlib.util, pathlib, sys, tempfile, unittest, json, types
+import base64, contextlib, importlib.util, pathlib, sys, tempfile, threading, unittest, json, types
 from unittest import mock
 ROOT=pathlib.Path(__file__).resolve().parents[1];sys.path.insert(0,str(ROOT/'scripts'))
 import signed_release as signed
@@ -84,6 +84,90 @@ class SignedReleaseTests(unittest.TestCase):
    self.assertIn('actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1',source)
    self.assertNotIn('uses: actions/cache@',source)
    if 'actions/setup-node@' in source:self.assertIn('package-manager-cache: false',source)
+ def test_overlay_skips_duplicate_frontend_build_while_preserving_release_config(self):
+  platform='windows' if signed.os.name=='nt' else 'macos';seen_overlay={}
+  with tempfile.TemporaryDirectory() as d:
+   root=pathlib.Path(d);desktop=root/'source/apps/desktop';desktop.mkdir(parents=True)
+   (root/'request.json').write_text(json.dumps({'sourceCommit':'a'*40,'repository':'MinhOmega/sabo-lab-next'}))
+   (desktop/'package.json').write_text('{"version":"0.8.1"}')
+   tauri_conf=desktop/'src-tauri/tauri.conf.json';tauri_conf.parent.mkdir(parents=True)
+   tauri_conf.write_text(json.dumps({'build':{'beforeBuildCommand':'npm run build'}}),encoding='utf-8')
+   overlay=root/'updater-config.json'
+   if platform=='macos':
+    bundle=root/'target/aarch64-apple-darwin/release/bundle/macos';(bundle/'Sabo Lab.app').mkdir(parents=True)
+    artifact=bundle/'Sabo Lab.app.tar.gz'
+   else:
+    bundle=root/'target/x86_64-pc-windows-msvc/release/bundle/nsis';bundle.mkdir(parents=True)
+    artifact=bundle/'Sabo Lab_0.8.1_x64-setup.exe'
+   artifact.write_bytes(b'app')
+   pathlib.Path(str(artifact)+'.sig').write_text(base64.b64encode(b'untrusted comment: x\nsig\ntrusted comment: timestamp:1 file:x version:0.8.1\nsig\n').decode())
+   def run(args,**kwargs):
+    if 'scripts/prepare-app-release.py' in args:
+     overlay.write_text(json.dumps({'bundle':{'createUpdaterArtifacts':True},'plugins':{'updater':{'pubkey':'fixture-pub'}}}),encoding='utf-8')
+    if 'tauri' in args:
+     seen_overlay.update(json.loads(overlay.read_text(encoding='utf-8')))
+    return types.SimpleNamespace(returncode=0)
+   @contextlib.contextmanager
+   def keychain(log):yield 'A'*40
+   with mock.patch.object(signed.build_runtime,'execute',side_effect=run),mock.patch.object(signed.macos_signing,'keychain',side_effect=keychain),mock.patch.object(signed.macos_signing,'verify',return_value={'ok':True}),mock.patch.dict(signed.os.environ,{'TAURI_SIGNING_PRIVATE_KEY':'fixture-key'}):
+    signed.run_build(root,platform)
+   self.assertEqual(seen_overlay['build']['beforeBuildCommand'],'')
+   self.assertEqual(seen_overlay['bundle'],{'createUpdaterArtifacts':True})
+   self.assertEqual(seen_overlay['plugins'],{'updater':{'pubkey':'fixture-pub'}})
+   custom=root/'custom-overlay.json'
+   custom.write_text(json.dumps({'build':{'beforeBuildCommand':'keep-me'}}),encoding='utf-8')
+   signed.disable_duplicate_frontend_build(custom,tauri_conf)
+   self.assertEqual(json.loads(custom.read_text(encoding='utf-8'))['build']['beforeBuildCommand'],'keep-me')
+   other_overlay=root/'other-overlay.json'
+   other_overlay.write_text(json.dumps({'bundle':{'createUpdaterArtifacts':True}}),encoding='utf-8')
+   other_conf=root/'other-tauri.conf.json'
+   other_conf.write_text(json.dumps({'build':{'beforeBuildCommand':'npm run build && node gen.js'}}),encoding='utf-8')
+   signed.disable_duplicate_frontend_build(other_overlay,other_conf)
+   self.assertNotIn('build',json.loads(other_overlay.read_text(encoding='utf-8')))
+   signed.disable_duplicate_frontend_build(other_overlay,root/'missing-tauri.conf.json')
+   self.assertNotIn('build',json.loads(other_overlay.read_text(encoding='utf-8')))
+ def test_parallel_stages_flush_captured_output_even_on_unexpected_error(self):
+  with tempfile.TemporaryDirectory() as d:
+   log_path=pathlib.Path(d)/'build-detail.txt'
+   def fake_stage(args,cwd,env,buf,timeout,label):
+    if label=='frontend-tests':
+     buf.write(b'partial-stage-5\n');buf.flush()
+     raise OSError('unexpected host failure')
+    buf.write(b'complete-stage-6\n');buf.flush()
+    return {'name':label,'startedAt':'now','durationSeconds':0.1,'returnCode':0,'failure':None,'success':True}
+   pair=[(5,pathlib.Path(d),['node','--test'],'frontend-tests'),(6,pathlib.Path(d),['python','-m','unittest'],'python-tests')]
+   with log_path.open('wb') as log,mock.patch.object(signed.build_runtime,'run_stage',side_effect=fake_stage):
+    with self.assertRaises(OSError):signed.run_parallel_stages(pair,{},log)
+   detail=log_path.read_bytes()
+   self.assertIn(b'\nSTAGE 5\npartial-stage-5\n',detail)
+   self.assertIn(b'\nSTAGE 6\ncomplete-stage-6\n',detail)
+   self.assertLess(detail.index(b'\nSTAGE 5\n'),detail.index(b'\nSTAGE 6\n'))
+ def test_parallel_stage_5_or_6_failure_stops_before_core_tests_and_signing(self):
+  platform='windows' if signed.os.name=='nt' else 'macos'
+  for fail_stages,expected_failed in [({5},5),({6},6),({5,6},5)]:
+   with self.subTest(fail_stages=fail_stages),tempfile.TemporaryDirectory() as d:
+    root=pathlib.Path(d);desktop=root/'source/apps/desktop';desktop.mkdir(parents=True)
+    (root/'request.json').write_text(json.dumps({'sourceCommit':'a'*40,'repository':'MinhOmega/sabo-lab-next'}))
+    (desktop/'package.json').write_text('{"version":"0.8.2"}')
+    calls=[];barrier=threading.Barrier(2,timeout=5)
+    def run(args,**kwargs):
+     calls.append(args);self.assertNotIn('TAURI_SIGNING_PRIVATE_KEY',kwargs['env'])
+     if args==['node','--test']:
+      barrier.wait();kwargs['stdout'].write(b'stage-5-output\n')
+      return types.SimpleNamespace(returncode=1 if 5 in fail_stages else 0)
+     if 'unittest' in args:
+      barrier.wait();kwargs['stdout'].write(b'stage-6-output\n')
+      return types.SimpleNamespace(returncode=1 if 6 in fail_stages else 0)
+     return types.SimpleNamespace(returncode=0)
+    with mock.patch.object(signed.build_runtime,'execute',side_effect=run),mock.patch.dict(signed.os.environ,{'TAURI_SIGNING_PRIVATE_KEY':'fixture-key'}):
+     with self.assertRaises(signed.builder.SafeError):signed.run_build(root,platform)
+    status=json.loads((root/'private-output/build-info.json').read_text(encoding='utf-8'))
+    self.assertEqual(status['failedStage'],expected_failed)
+    self.assertEqual([s['name'] for s in status['stages']],signed.STAGE_NAMES[:6])
+    self.assertFalse(any('crates/sabo-core/Cargo.toml' in c for c in calls))
+    self.assertFalse(any('tauri' in c for c in calls))
+    detail=(root/'private-output/build-detail.txt').read_bytes()
+    self.assertLess(detail.index(b'\nSTAGE 5\nstage-5-output\n'),detail.index(b'\nSTAGE 6\nstage-6-output\n'))
 class QuickVerificationTests(unittest.TestCase):
  def build(self,mode,verification=True):
   platform='windows' if signed.os.name=='nt' else 'macos';calls=[]
