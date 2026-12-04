@@ -60,7 +60,18 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         if: steps.source.outputs.skip != 'true'
         with:
+          # Keep in sync with rust-toolchain.toml in sabo-lab-next.
+          toolchain: 1.100.1
           targets: x86_64-pc-windows-msvc
+      - name: Use Tauri's hash-pinned NSIS toolset, not the runner's makensis
+        # tauri-bundler >= 2.11 (Tauri CLI 2.13) prefers a makensis found on PATH
+        # (windows-2022 ships NSIS 3.10 via Chocolatey) over its own verified
+        # NSIS 3.13 download. Drop PATH entries containing makensis.exe.
+        if: steps.source.outputs.skip != 'true'
+        shell: pwsh
+        run: |
+          $kept = $env:PATH -split ';' | Where-Object { $_ -and -not (Test-Path -LiteralPath (Join-Path $_ 'makensis.exe')) }
+          "PATH=$($kept -join ';')" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - name: Test and build Windows NSIS (detailed output stays private)
         id: build
         if: steps.source.outputs.skip != 'true'
