@@ -65,10 +65,12 @@ class RootCargoWorkspaceTests(unittest.TestCase):
     try: return plan()
     finally: path.write_text(original)
    base=plan();config,key=base
-   self.assertEqual(set(config),{'Cargo.toml','Cargo.lock','crates/sabo-core/Cargo.toml','apps/desktop/src-tauri/Cargo.toml'})
+   # Keys are `str(path.relative_to(source))`, so they use the host path separator.
+   core=str((source/'crates/sabo-core/Cargo.toml').relative_to(source))
+   self.assertEqual(set(config),{'Cargo.toml','Cargo.lock',core,str((source/'apps/desktop/src-tauri/Cargo.toml').relative_to(source))})
    self.assertEqual(set(config['Cargo.toml']),{'workspace'});self.assertEqual(set(config['Cargo.toml']['workspace']),{'resolver','members','exclude','package','dependencies'})
    self.assertEqual(config['Cargo.lock'],[{'name':'serde','version':'1.0.219','source':'registry+https://github.com/rust-lang/crates.io-index','checksum':'abc'}])
-   self.assertEqual(config['crates/sabo-core/Cargo.toml'],{'dependencies':{'serde':{'workspace':True}}})
+   self.assertEqual(config[core],{'dependencies':{'serde':{'workspace':True}}})
    for label,path,old,new in [
     ('workspace dependency version',source/'Cargo.toml','serde="1.0.219"','serde="1.0.220"'),
     ('workspace members',source/'Cargo.toml','"apps/desktop/src-tauri"]','"apps/desktop/src-tauri","crates/sabo-quests"]'),
@@ -87,7 +89,7 @@ class RootCargoWorkspaceTests(unittest.TestCase):
    source=pathlib.Path(d)/'source'
    write(source/'crates/sabo-core/Cargo.toml',b'[package]\nname="sabo-core"\nversion="0.1.0"\n[dependencies]\nserde="1"\n[features]\nx=[]\n');write(source/'crates/sabo-core/Cargo.lock',LOCK);write(source/'apps/desktop/src-tauri/Cargo.toml',b'[package]\nname="desktop"\nversion="0.3.19"\n');write(source/'apps/desktop/src-tauri/Cargo.lock',LOCK)
    config=cache.dependency_config(source)
-   self.assertEqual(set(config),{'crates/sabo-core/Cargo.toml','crates/sabo-core/Cargo.lock','apps/desktop/src-tauri/Cargo.toml','apps/desktop/src-tauri/Cargo.lock'})
+   self.assertEqual(set(config),{str(p.relative_to(source)) for p in source.rglob('*') if p.name in ('Cargo.toml','Cargo.lock')})
    for path in sorted(source.rglob('Cargo.toml')):
     data=tomllib.loads(path.read_text(encoding='utf-8'))
     self.assertEqual(config[str(path.relative_to(source))],{k:v for k,v in data.items() if k in previous})
