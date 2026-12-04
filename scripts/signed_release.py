@@ -68,6 +68,19 @@ def disable_duplicate_frontend_build(overlay,tauri_conf):
   build_cfg['beforeBuildCommand']=''
   builder.save_json(overlay,data)
 
+def apply_verify_nsis_zlib(overlay,verification,platform):
+ if not verification or platform!='windows' or not overlay.is_file():return
+ data=json.loads(overlay.read_text(encoding='utf-8'))
+ if not isinstance(data,dict):return
+ bundle_cfg=data.setdefault('bundle',{})
+ if not isinstance(bundle_cfg,dict):return
+ windows_cfg=bundle_cfg.setdefault('windows',{})
+ if not isinstance(windows_cfg,dict):return
+ nsis_cfg=windows_cfg.setdefault('nsis',{})
+ if isinstance(nsis_cfg,dict) and 'compression' not in nsis_cfg:
+  nsis_cfg['compression']='zlib'
+  builder.save_json(overlay,data)
+
 def run_parallel_stages(pair,env,log):
  with contextlib.ExitStack() as stack:
   buffers=[stack.enter_context(tempfile.TemporaryFile()) for _ in pair]
@@ -142,6 +155,7 @@ def run_build(root,platform,verification=False,mode='full'):
     if not private:raise builder.SafeError('Missing updater signing key.')
     child.update(TAURI_SIGNING_PRIVATE_KEY=private,TAURI_SIGNING_PRIVATE_KEY_PASSWORD=os.environ.get('TAURI_SIGNING_PRIVATE_KEY_PASSWORD',''))
     disable_duplicate_frontend_build(overlay,desktop/'src-tauri/tauri.conf.json')
+    apply_verify_nsis_zlib(overlay,verification,platform)
    log.write(('\nSTAGE %d\n'%index).encode());log.flush()
    with contextlib.ExitStack() as signing:
     if platform=='macos' and STAGE_NAMES[index-1]=='signed-package':
