@@ -8,6 +8,8 @@ import random
 import sys
 import tarfile
 import tempfile
+import threading
+import time
 import types
 import unittest
 import urllib.error
@@ -195,3 +197,57 @@ class CacheTests(unittest.TestCase):
   rows += [{'id':20,'name':cache.MARKER,'tag_name':'signed-windows-ci-example','draft':True},{'id':21,'name':cache.MARKER,'tag_name':'ci-deps-cache-v1-macos-example','draft':True},{'id':22,'name':cache.MARKER,'tag_name':'ci-deps-cache-v1-windows-public','draft':False}]
   with mock.patch.object(cache.builder,'api',side_effect=lambda p,**k:rows if not k else {}) as api:cache.prune(c)
   deletes=[int(call.args[0].rsplit('/',1)[1]) for call in api.call_args_list if call.kwargs.get('method')=='DELETE'];self.assertEqual(sorted(deletes),[1,2])
+ def test_parallel_multipart_restore_preserves_order_digests_and_cleans_up_on_error(self):
+  with tempfile.TemporaryDirectory() as d,mock.patch.object(cache,'PART_SIZE',256),mock.patch.object(cache,'MAX_ARCHIVE_BY_PLATFORM',{'windows':8192,'macos':4096}):
+   base=pathlib.Path(d);root=base/'build';root.mkdir();c=config();assets={};release={'id':1,'draft':True,'name':cache.MARKER,'assets':[]}
+   write(root/'private-output/build-info.json',json.dumps({'status':'success','sourceCommit':SHA}).encode());write(root/'request.json',json.dumps({'sourceCommit':SHA}).encode())
+   payload=random.Random(7).randbytes(2048);write(root/'target/debug/deps/libserde-ab.rlib',payload)
+   def upload(_id,path):
+    data=path.read_bytes();assets[path.name]=data;release['assets'].append({'name':path.name,'id':len(assets),'size':len(data)})
+   with mock.patch.object(cache.builder,'ensure_private'),mock.patch.object(cache.builder,'release_for',return_value=None),mock.patch.object(cache.builder,'api',return_value=release),mock.patch.object(cache.builder,'upload_asset',side_effect=upload),mock.patch.object(cache,'prune'):
+    self.assertEqual(cache.save(root,c),'saved')
+   manifest=json.loads(assets['cache-manifest.json']);part_count=len(manifest['parts']);self.assertGreaterEqual(part_count,4)
+   restored=base/'parallel-ok';restored.mkdir();lock=threading.Lock();active=0;max_active=0;max_parts_on_disk=0;barrier=threading.Barrier(2,timeout=5)
+   def out_of_order_download(asset,path,limit):
+    nonlocal active,max_active,max_parts_on_disk
+    name=asset['name'];data=assets[name];self.assertLessEqual(len(data),limit)
+    if name.endswith('.part'):
+     with lock:
+      active+=1;max_active=max(max_active,active)
+     try:
+      index=int(name.split('-')[1].split('.')[0])
+      if index<2:barrier.wait()
+      # Reverse delay so later parts finish before earlier ones.
+      time.sleep((part_count-index)*0.005)
+      path.write_bytes(data)
+      with lock:
+       on_disk=len(list(path.parent.glob('deps-*.part')))
+       max_parts_on_disk=max(max_parts_on_disk,on_disk)
+      return hashlib.sha256(data).hexdigest()
+     finally:
+      with lock:active-=1
+    path.write_bytes(data);return hashlib.sha256(data).hexdigest()
+   with mock.patch.object(cache.builder,'ensure_private'),mock.patch.object(cache.builder,'release_for',return_value=release),mock.patch.object(cache,'download_asset',side_effect=out_of_order_download):
+    self.assertEqual(cache.restore(restored,c),'hit')
+   self.assertGreaterEqual(max_active,2);self.assertLessEqual(max_active,4);self.assertLessEqual(max_parts_on_disk,4)
+   self.assertEqual((restored/'target/debug/deps/libserde-ab.rlib').read_bytes(),payload)
+   bad_digest=base/'parallel-bad-digest';bad_digest.mkdir()
+   def corrupt_part(asset,path,limit):
+    data=assets[asset['name']];path.write_bytes(data)
+    return '0'*64 if asset['name']=='deps-02.part' else hashlib.sha256(data).hexdigest()
+   with mock.patch.object(cache.builder,'ensure_private'),mock.patch.object(cache.builder,'release_for',return_value=release),mock.patch.object(cache,'download_asset',side_effect=corrupt_part):
+    with self.assertRaisesRegex(cache.builder.SafeError,'CACHE_PART_DIGEST'):cache.restore(bad_digest,c)
+   self.assertFalse((bad_digest/'target').exists());self.assertEqual(list(bad_digest.iterdir()),[])
+   for label,mutate,size_override in [('bad-hex',lambda m:m['parts'][1].update(sha256='not-a-hex-digest'),None),
+                                      ('non-str-sha',lambda m:m['parts'][1].update(sha256=12345),None),
+                                      ('bool-bytes',lambda m:m['parts'][1].update(bytes=True),1)]:
+    with self.subTest(case=label):
+     bad_policy=base/('parallel-bad-policy-'+label);bad_policy.mkdir()
+     mutated=json.loads(assets['cache-manifest.json']);mutate(mutated)
+     assets_bad={**assets,'cache-manifest.json':json.dumps(mutated).encode()}
+     rel_bad={**release,'assets':[({**a,'size':size_override} if size_override is not None and a['name']=='deps-01.part' else a) for a in release['assets']]}
+     def fetch_policy(asset,path,limit):
+      data=assets_bad[asset['name']];path.write_bytes(data);return hashlib.sha256(data).hexdigest()
+     with mock.patch.object(cache.builder,'ensure_private'),mock.patch.object(cache.builder,'release_for',return_value=rel_bad),mock.patch.object(cache,'download_asset',side_effect=fetch_policy) as fetch:
+      with self.assertRaisesRegex(cache.builder.SafeError,'CACHE_PART_POLICY'):cache.restore(bad_policy,c)
+      self.assertEqual(fetch.call_count,1);self.assertFalse((bad_policy/'target').exists())
