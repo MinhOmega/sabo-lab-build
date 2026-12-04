@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import tomllib
 import traceback
 import urllib.error
@@ -100,6 +101,17 @@ def dependency_config(source):
     return result
 
 
+def compression_mode():
+    return 'zstd' if shutil.which('zstd') else 'gzip'
+
+
+def _compression_for(config):
+    mode = config.get('compression', 'gzip')
+    if mode not in ('gzip', 'zstd'):
+        raise builder.SafeError('CACHE_MANIFEST_POLICY')
+    return mode
+
+
 def plan(root, platform):
     if platform not in ('windows', 'macos'):
         raise builder.SafeError('CACHE_PLATFORM')
@@ -107,16 +119,19 @@ def plan(root, platform):
     rust = subprocess.run(['rustc', '-Vv'], capture_output=True, text=True,
                           check=True, timeout=30, env=env).stdout
     target = 'x86_64-pc-windows-msvc' if platform == 'windows' else 'aarch64-apple-darwin'
+    compression = compression_mode()
     identity = {'schema': SCHEMA, 'platform': platform, 'target': target,
         'rustc': rust, 'imageOS': os.environ.get('ImageOS', ''),
         'imageVersion': os.environ.get('ImageVersion', ''),
         'root': str(root.resolve()), 'profile': build_runtime.PROFILE,
         'buildFlags': {k: env.get(k, '') for k in ('RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS', 'CC', 'CXX', 'CFLAGS', 'CXXFLAGS', 'MACOSX_DEPLOYMENT_TARGET', 'SDKROOT')},
         'dependencies': dependency_config(root / 'source'),
-        'workspaceNames': workspace_names(root / 'source')}
+        'workspaceNames': workspace_names(root / 'source'),
+        'registryAreas': ['cache', 'index'],
+        'compression': compression}
     key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     return {'schema': SCHEMA, 'key': key, 'platform': platform, 'target': target,
-            'workspaceNames': identity['workspaceNames'],
+            'workspaceNames': identity['workspaceNames'], 'compression': compression,
             'tag': f'ci-deps-cache-v1-{platform}-{key[:32]}'}
 
 
@@ -140,7 +155,7 @@ def allowed(name, config):
     if not parts or parts[0] not in ('target', 'registry'):
         return False
     if parts[0] == 'registry':
-        return len(parts) >= 3 and parts[1] in ('cache', 'index', 'src') and not any(
+        return len(parts) >= 3 and parts[1] in ('cache', 'index') and not any(
             p.casefold() in ('config', 'config.toml', 'credentials', 'credentials.toml', '.git') for p in parts[2:])
     i = 1
     if len(parts) > 1 and parts[1] == config['target']:
@@ -156,8 +171,19 @@ def allowed(name, config):
 
 
 def cache_files(root, config):
-    for prefix, base in [('target', root / 'target'), ('registry', root / 'cargo-home/registry')]:
-        if not base.exists():
+    roots = [('target', root / 'target')]
+    registry = root / 'cargo-home/registry'
+    if registry.is_symlink():
+        raise builder.SafeError('CACHE_FILE_CHANGED')
+    if registry.is_dir():
+        roots.extend([
+            ('registry/cache', registry / 'cache'),
+            ('registry/index', registry / 'index'),
+        ])
+    for prefix, base in roots:
+        if base.is_symlink():
+            raise builder.SafeError('CACHE_FILE_CHANGED')
+        if not base.is_dir():
             continue
         for path in base.rglob('*'):
             if path.is_symlink() or not path.is_file():
@@ -179,62 +205,181 @@ class LimitedWriter:
         return self.output.flush()
 
 
-def pack(root, config, destination):
+def _write_tar_entries(root, config, archive):
     count = total = 0
+    for path, name in cache_files(root, config):
+        # Cargo can hardlink .rlib and .lib outputs on Windows.
+        # TarFile.gettarinfo deduplicates their inode as LNKTYPE,
+        # which our restore correctly rejects. Archive the bytes of
+        # each verified regular file; never admit a link entry.
+        before = path.lstat()
+        if (not stat.S_ISREG(before.st_mode) or
+                getattr(before, 'st_file_attributes', 0) & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400)):
+            raise builder.SafeError('CACHE_FILE_CHANGED')
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NOFOLLOW', 0))
+        with os.fdopen(descriptor, 'rb') as stream:
+            current = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(current.st_mode) or
+                    (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) !=
+                    (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns)):
+                raise builder.SafeError('CACHE_FILE_CHANGED')
+            count += 1
+            size = current.st_size
+            total += size
+            if count > MAX_ENTRIES or size > MAX_FILE or total > MAX_EXPANDED:
+                raise builder.SafeError('CACHE_EXPANDED_LIMIT')
+            item = tarfile.TarInfo(name)
+            item.size = size
+            item.mode = stat.S_IMODE(current.st_mode) & 0o777
+            item.mtime = current.st_mtime
+            archive.addfile(item, stream)
+            after = os.fstat(stream.fileno())
+            if (current.st_size, current.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+                raise builder.SafeError('CACHE_FILE_CHANGED')
+    return count, total
+
+
+def pack(root, config, destination):
+    compression = _compression_for(config)
     with destination.open('xb') as raw:
-        with gzip.GzipFile(fileobj=LimitedWriter(raw, archive_limit(config)), mode='wb', compresslevel=1, mtime=0) as compressed:
-            with tarfile.open(fileobj=compressed, mode='w|') as archive:
-                for path, name in cache_files(root, config):
-                    # Cargo can hardlink .rlib and .lib outputs on Windows.
-                    # TarFile.gettarinfo deduplicates their inode as LNKTYPE,
-                    # which our restore correctly rejects. Archive the bytes of
-                    # each verified regular file; never admit a link entry.
-                    before = path.lstat()
-                    if (not stat.S_ISREG(before.st_mode) or
-                            getattr(before, 'st_file_attributes', 0) & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400)):
-                        raise builder.SafeError('CACHE_FILE_CHANGED')
-                    descriptor = os.open(path, os.O_RDONLY | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NOFOLLOW', 0))
-                    with os.fdopen(descriptor, 'rb') as stream:
-                        current = os.fstat(stream.fileno())
-                        if (not stat.S_ISREG(current.st_mode) or
-                                (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) !=
-                                (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns)):
-                            raise builder.SafeError('CACHE_FILE_CHANGED')
-                        count += 1
-                        size = current.st_size
-                        total += size
-                        if count > MAX_ENTRIES or size > MAX_FILE or total > MAX_EXPANDED:
-                            raise builder.SafeError('CACHE_EXPANDED_LIMIT')
-                        item = tarfile.TarInfo(name)
-                        item.size = size
-                        item.mode = stat.S_IMODE(current.st_mode) & 0o777
-                        item.mtime = current.st_mtime
-                        archive.addfile(item, stream)
-                        after = os.fstat(stream.fileno())
-                        if (current.st_size, current.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
-                            raise builder.SafeError('CACHE_FILE_CHANGED')
+        limited = LimitedWriter(raw, archive_limit(config))
+        if compression == 'gzip':
+            with gzip.GzipFile(fileobj=limited, mode='wb', compresslevel=1, mtime=0) as compressed:
+                with tarfile.open(fileobj=compressed, mode='w|') as archive:
+                    return _write_tar_entries(root, config, archive)
+        zstd_path = shutil.which('zstd')
+        if not zstd_path:
+            raise builder.SafeError('CACHE_COMPRESS_FAILED')
+        proc = subprocess.Popen(
+            [zstd_path, '-T0', '-3', '-q', '--no-progress'],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+        reader_error = []
+
+        def drain_stdout():
+            try:
+                while chunk := proc.stdout.read(256 * 1024):
+                    limited.write(chunk)
+                limited.flush()
+            except Exception as error:
+                reader_error.append(error)
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            finally:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+
+        reader = threading.Thread(target=drain_stdout, daemon=True)
+        reader.start()
+        main_error = None
+        zstd_exited = False
+        count = total = 0
+        try:
+            with tarfile.open(fileobj=proc.stdin, mode='w|') as archive:
+                try:
+                    count, total = _write_tar_entries(root, config, archive)
+                except Exception as error:
+                    main_error = error
+                    raise
+        except Exception as error:
+            if main_error is None:
+                main_error = error
+        finally:
+            if main_error is not None:
+                zstd_exited = proc.poll() is not None
+                if not zstd_exited:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+            reader.join()
+            proc.wait()
+
+        if isinstance(main_error, builder.SafeError):
+            raise main_error
+        if reader_error:
+            raise reader_error[0]
+        if main_error is not None:
+            if (isinstance(main_error, BrokenPipeError) or zstd_exited) and proc.returncode != 0:
+                raise builder.SafeError('CACHE_COMPRESS_FAILED') from None
+            raise main_error
+        if proc.returncode != 0:
+            raise builder.SafeError('CACHE_COMPRESS_FAILED')
+        return count, total
+
+
+def _extract_tar(archive, destination, config):
+    count = total = 0
+    seen = set()
+    for item in archive:
+        count += 1
+        total += item.size
+        if (count > MAX_ENTRIES or item.size < 0 or item.size > MAX_FILE or
+                total > MAX_EXPANDED or not item.isfile() or not allowed(item.name, config) or item.name in seen):
+            raise builder.SafeError('CACHE_ARCHIVE_POLICY')
+        seen.add(item.name)
+        path = destination.joinpath(*pathlib.PurePosixPath(item.name).parts)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with archive.extractfile(item) as source, path.open('xb') as output:
+            shutil.copyfileobj(source, output)
+        os.chmod(path, item.mode & 0o777)
+        os.utime(path, (item.mtime, item.mtime))
     return count, total
 
 
 def extract(archive_path, destination, config):
-    count = total = 0
-    seen = set()
+    compression = _compression_for(config)
     destination.mkdir()
-    with tarfile.open(archive_path, 'r|gz') as archive:
-        for item in archive:
-            count += 1
-            total += item.size
-            if (count > MAX_ENTRIES or item.size < 0 or item.size > MAX_FILE or
-                    total > MAX_EXPANDED or not item.isfile() or not allowed(item.name, config) or item.name in seen):
-                raise builder.SafeError('CACHE_ARCHIVE_POLICY')
-            seen.add(item.name)
-            path = destination.joinpath(*pathlib.PurePosixPath(item.name).parts)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with archive.extractfile(item) as source, path.open('xb') as output:
-                shutil.copyfileobj(source, output)
-            os.chmod(path, item.mode & 0o777)
-            os.utime(path, (item.mtime, item.mtime))
-    return count, total
+    if compression == 'gzip':
+        with tarfile.open(archive_path, 'r|gz') as archive:
+            return _extract_tar(archive, destination, config)
+    zstd_path = shutil.which('zstd')
+    if not zstd_path:
+        raise builder.SafeError('CACHE_DECOMPRESS_FAILED')
+    proc = subprocess.Popen(
+        [zstd_path, '-d', '-c', '-q', '--no-progress', '--', str(archive_path)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    ok = False
+    try:
+        try:
+            with tarfile.open(fileobj=proc.stdout, mode='r|') as archive:
+                result = _extract_tar(archive, destination, config)
+        except (tarfile.TarError, EOFError):
+            raise builder.SafeError('CACHE_ARCHIVE_CORRUPT') from None
+        trailing = 0
+        while chunk := proc.stdout.read(65536):
+            trailing += len(chunk)
+            if trailing > 1024 * 1024:
+                raise builder.SafeError('CACHE_ARCHIVE_CORRUPT')
+        proc.stdout.close()
+        if proc.wait() != 0:
+            raise builder.SafeError('CACHE_ARCHIVE_CORRUPT')
+        ok = True
+        return result
+    finally:
+        if not ok:
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+            proc.wait()
 
 
 def download_asset(asset, destination, limit):
@@ -294,9 +439,11 @@ def restore(root, config):
         meta = work / 'manifest.json'
         download_asset(manifest_asset, meta, MAX_MANIFEST)
         data = json.loads(meta.read_text(encoding='utf-8'))
+        compression = _compression_for(config)
         if (data.get('schema') != SCHEMA or data.get('key') != config['key'] or
                 data.get('platform') != config['platform'] or data.get('target') != config['target'] or
                 data.get('workspaceNames') != config['workspaceNames'] or
+                data.get('compression', 'gzip') != compression or
                 not re.fullmatch('[0-9a-f]{40}', data.get('sourceCommit', '')) or
                 not isinstance(data.get('parts'), list) or not 1 <= len(data['parts']) <= part_limit(config) or
                 not isinstance(data.get('archiveBytes'), int) or not 0 < data['archiveBytes'] <= archive_limit(config)):
@@ -317,7 +464,7 @@ def restore(root, config):
             if planned_size > limit:
                 raise builder.SafeError('CACHE_COMPRESSED_LIMIT')
             part_specs.append((index, part, asset, work / name))
-        archive = work / 'deps.tar.gz'
+        archive = work / ('deps.tar.zst' if compression == 'zstd' else 'deps.tar.gz')
         size = 0
         archive_digest = hashlib.sha256()
         max_workers = min(4, len(part_specs))
@@ -420,32 +567,101 @@ def save(root, config):
         if (datetime.datetime.now(datetime.timezone.utc) - created).total_seconds() < 7200:
             return 'save-in-progress'
         builder.api('/repos/' + builder.REPOSITORY + '/releases/' + str(existing['id']), method='DELETE')
+    compression = _compression_for(config)
     with tempfile.TemporaryDirectory(prefix='sabo-cache-save-', dir=root) as work:
         work = pathlib.Path(work)
-        archive = work / 'deps.tar.gz'
+        archive = work / ('deps.tar.zst' if compression == 'zstd' else 'deps.tar.gz')
         count, total = pack(root, config, archive)
         if not count:
             return 'empty'
+        limit = archive_limit(config)
+        if archive.stat().st_size > limit:
+            raise builder.SafeError('CACHE_COMPRESSED_LIMIT')
         release = builder.api('/repos/' + builder.REPOSITORY + '/releases', method='POST', data={
             'tag_name': config['tag'], 'target_commitish': request['sourceCommit'], 'name': MARKER,
             'body': 'Private third-party compiler cache only. No source, workspace crates, bundles or signing keys.',
             'draft': True, 'prerelease': True})
+        archive_digest = hashlib.sha256()
+        archive_bytes = 0
         parts = []
-        with archive.open('rb') as stream:
-            for index in range(part_limit(config)):
-                data = stream.read(PART_SIZE)
-                if not data:
-                    break
-                path = work / f'deps-{index:02d}.part'
-                path.write_bytes(data)
-                parts.append({'name': path.name, 'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest()})
+        created_paths = []
+        max_parts = part_limit(config)
+        max_workers = 4
+
+        def read_next_part(stream, path):
+            chunk = stream.read(min(1024 * 1024, PART_SIZE))
+            if not chunk:
+                return None
+            part_digest = hashlib.sha256()
+            written = 0
+            with path.open('xb') as output:
+                while chunk:
+                    output.write(chunk)
+                    part_digest.update(chunk)
+                    archive_digest.update(chunk)
+                    written += len(chunk)
+                    if written >= PART_SIZE:
+                        break
+                    chunk = stream.read(min(1024 * 1024, PART_SIZE - written))
+            return {'name': path.name, 'bytes': written, 'sha256': part_digest.hexdigest()}
+
+        def upload_part(path):
+            try:
                 builder.upload_asset(release['id'], path)
-                path.unlink()
-            if stream.read(1):
-                raise builder.SafeError('CACHE_COMPRESSED_LIMIT')
+            finally:
+                path.unlink(missing_ok=True)
+
+        try:
+            with archive.open('rb') as stream, concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+                pending = {}
+                next_index = 0
+                eof = False
+                while not eof or pending:
+                    while not eof and len(pending) < max_workers:
+                        if next_index >= max_parts:
+                            if stream.read(1):
+                                for remaining in pending:
+                                    remaining.cancel()
+                                raise builder.SafeError('CACHE_COMPRESSED_LIMIT')
+                            eof = True
+                            break
+                        path = work / f'deps-{next_index:02d}.part'
+                        part_meta = read_next_part(stream, path)
+                        if part_meta is None:
+                            eof = True
+                            break
+                        archive_bytes += part_meta['bytes']
+                        if archive_bytes > limit:
+                            path.unlink(missing_ok=True)
+                            for remaining in pending:
+                                remaining.cancel()
+                            raise builder.SafeError('CACHE_COMPRESSED_LIMIT')
+                        created_paths.append(path)
+                        parts.append(part_meta)
+                        pending[pool.submit(upload_part, path)] = next_index
+                        next_index += 1
+                    if not pending:
+                        break
+                    done, _ = concurrent.futures.wait(pending, return_when=concurrent.futures.FIRST_COMPLETED)
+                    first_error = None
+                    for future in done:
+                        pending.pop(future)
+                        try:
+                            future.result()
+                        except Exception as error:
+                            if first_error is None:
+                                first_error = error
+                    if first_error is not None:
+                        for remaining in pending:
+                            remaining.cancel()
+                        raise first_error
+        finally:
+            for path in created_paths:
+                path.unlink(missing_ok=True)
         manifest = {k: config[k] for k in ('schema', 'key', 'platform', 'target', 'workspaceNames')}
-        manifest.update(sourceCommit=request['sourceCommit'], archiveBytes=archive.stat().st_size,
-                        archiveSha256=sha256(archive), parts=parts, files=count, expandedBytes=total,
+        manifest['compression'] = compression
+        manifest.update(sourceCommit=request['sourceCommit'], archiveBytes=archive_bytes,
+                        archiveSha256=archive_digest.hexdigest(), parts=parts, files=count, expandedBytes=total,
                         createdAt=datetime.datetime.now(datetime.timezone.utc).isoformat())
         path = work / 'cache-manifest.json'
         builder.save_json(path, manifest)
@@ -481,6 +697,7 @@ def main():
         outcome = 'unavailable-cold-build' if a.action == 'restore' else 'not-saved'
     elapsed = round((datetime.datetime.now(datetime.timezone.utc) - started).total_seconds(), 3)
     summary = {'action': a.action, 'outcome': outcome, 'durationSeconds': elapsed,
+        'compression': compression_mode(),
         'compressedLimitBytes': archive_limit({'platform': a.platform}),
         'expandedLimitBytes': MAX_EXPANDED, 'partBytes': PART_SIZE}
     if error_info:summary['error'] = error_info
