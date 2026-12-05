@@ -1,0 +1,196 @@
+name: Private pull request check
+run-name: 'PR #${{ github.event.client_payload.pr_number || inputs.pr_number || github.run_id }} check ${{ github.event.client_payload.head_short }}'
+# The private repository keeps no check of its own: it only dispatches this
+# workflow. The three jobs of its former quality gate run here, against the
+# private pull request merged with its base. Detailed output never reaches this
+# public repository: it goes to a private draft release in the source repository.
+on:
+  repository_dispatch:
+    types: [private-pr-check]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Pull request number in the private source repository
+        type: string
+        required: true
+      head_sha:
+        description: Expected head commit; the run stops when the pull request has moved on (optional)
+        type: string
+        default: ''
+permissions:
+  contents: read
+concurrency:
+  group: private-pr-check-${{ github.event.client_payload.pr_number || inputs.pr_number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  start:
+    runs-on: ubuntu-24.04
+    environment: private-build
+    timeout-minutes: 5
+    outputs:
+      state: ${{ steps.start.outputs.state }}
+      head_sha: ${{ steps.start.outputs.head_sha }}
+      base_ref: ${{ steps.start.outputs.base_ref }}
+      base_sha: ${{ steps.start.outputs.base_sha }}
+      reviewed_change: ${{ steps.start.outputs.reviewed_change }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Resolve the pull request and mark the check pending
+        id: start
+        env:
+          SABO_PRIVATE_REPO_TOKEN: ${{ secrets.SABO_PRIVATE_REPO_TOKEN }}
+          PR_NUMBER: ${{ github.event.client_payload.pr_number || inputs.pr_number }}
+          HEAD_SHA: ${{ github.event.client_payload.head_sha || inputs.head_sha }}
+          BASE_REF: ${{ github.event.client_payload.base_ref || '' }}
+        run: python scripts/private_pr_check.py start --root "$RUNNER_TEMP/sabo-pr-check"
+
+  contracts-and-paths:
+    needs: start
+    if: needs.start.outputs.state == 'ready'
+    runs-on: ubuntu-24.04
+    environment: private-build
+    timeout-minutes: 20
+    outputs:
+      stage: ${{ steps.check.outputs.failed || steps.fetch.outputs.outcome }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch the private pull request merged with its base
+        id: fetch
+        env:
+          SABO_PRIVATE_REPO_TOKEN: ${{ secrets.SABO_PRIVATE_REPO_TOKEN }}
+          PR_NUMBER: ${{ github.event.client_payload.pr_number || inputs.pr_number }}
+          HEAD_SHA: ${{ needs.start.outputs.head_sha }}
+          BASE_REF: ${{ needs.start.outputs.base_ref }}
+          BASE_SHA: ${{ needs.start.outputs.base_sha }}
+          REVIEWED_CHANGE: ${{ needs.start.outputs.reviewed_change }}
+        run: python scripts/private_pr_check.py fetch --root "$RUNNER_TEMP/sabo-pr-check" --job contracts-and-paths
+      - name: Check contracts and shipped paths (output stays private)
+        id: check
+        if: steps.fetch.outputs.outcome == 'ready'
+        run: python scripts/private_pr_check.py run --root "$RUNNER_TEMP/sabo-pr-check" --job contracts-and-paths
+      - name: Save private diagnostic log
+        if: always()
+        env:
+          SABO_PRIVATE_REPO_TOKEN: ${{ secrets.SABO_PRIVATE_REPO_TOKEN }}
+          PR_NUMBER: ${{ github.event.client_payload.pr_number || inputs.pr_number }}
+        run: python scripts/private_pr_check.py diagnostics --root "$RUNNER_TEMP/sabo-pr-check" --job contracts-and-paths
+      - name: Remove private source
+        if: always()
+        run: python -c 'import os,shutil; shutil.rmtree(os.path.join(os.environ["RUNNER_TEMP"],"sabo-pr-check"),ignore_errors=True)'
+
+  windows-scripts-tests:
+    needs: start
+    if: needs.start.outputs.state == 'ready'
+    runs-on: windows-2022
+    environment: private-build
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      stage: ${{ steps.check.outputs.failed || steps.fetch.outputs.outcome }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch the private pull request merged with its base
+        id: fetch
+        env:
+          SABO_PRIVATE_REPO_TOKEN: ${{ secrets.SABO_PRIVATE_REPO_TOKEN }}
+          PR_NUMBER: ${{ github.event.client_payload.pr_number || inputs.pr_number }}
+          HEAD_SHA: ${{ needs.start.outputs.head_sha }}
+          BASE_REF: ${{ needs.start.outputs.base_ref }}
+          BASE_SHA: ${{ needs.start.outputs.base_sha }}
+          REVIEWED_CHANGE: ${{ needs.start.outputs.reviewed_change }}
+        run: python scripts/private_pr_check.py fetch --root "$RUNNER_TEMP/sabo-pr-check" --job windows-scripts-tests
+      - name: Check contracts, shipped paths and scripts tests on Windows (output stays private)
+        id: check
+        if: steps.fetch.outputs.outcome == 'ready'
+        run: python scripts/private_pr_check.py run --root "$RUNNER_TEMP/sabo-pr-check" --job windows-scripts-tests
+      - name: Save private diagnostic log
+        if: always()
+        env:
+          SABO_PRIVATE_REPO_TOKEN: ${{ secrets.SABO_PRIVATE_REPO_TOKEN }}
+          PR_NUMBER: ${{ github.event.client_payload.pr_number || inputs.pr_number }}
+        run: python scripts/private_pr_check.py diagnostics --root "$RUNNER_TEMP/sabo-pr-check" --job windows-scripts-tests
+      - name: Remove private source
+        if: always()
+        run: python -c 'import os,shutil; shutil.rmtree(os.path.join(os.environ["RUNNER_TEMP"],"sabo-pr-check"),ignore_errors=True)'
+
+  # Same root as verify-delivery.yml: the private dependency cache is keyed on it.
+  windows-desktop-check:
+    needs: start
+    if: needs.start.outputs.state == 'ready'
+    runs-on: windows-2022
+    environment: private-build
+    timeout-minutes: 75
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      stage: ${{ steps.check.outputs.failed || steps.fetch.outputs.outcome }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable branch; version pinned below
+        with:
+          # Keep in sync with rust-toolchain.toml in sabo-lab-next.
+          toolchain: 1.100.1
+      - name: Fetch the private pull request merged with its base
+        id: fetch
+        env:
+          SABO_PRIVATE_REPO_TOKEN: ${{ secrets.SABO_PRIVATE_REPO_TOKEN }}
+          PR_NUMBER: ${{ github.event.client_payload.pr_number || inputs.pr_number }}
+          HEAD_SHA: ${{ needs.start.outputs.head_sha }}
+          BASE_REF: ${{ needs.start.outputs.base_ref }}
+          BASE_SHA: ${{ needs.start.outputs.base_sha }}
+          REVIEWED_CHANGE: ${{ needs.start.outputs.reviewed_change }}
+        run: python scripts/private_pr_check.py fetch --root "$RUNNER_TEMP/sabo-signed-windows" --job windows-desktop-check
+      - name: Restore private third-party compiler cache
+        if: steps.fetch.outputs.outcome == 'ready'
+        env:
+          SABO_PRIVATE_REPO_TOKEN: ${{ secrets.SABO_PRIVATE_REPO_TOKEN }}
+        run: python scripts/private_cache.py restore --root "$RUNNER_TEMP/sabo-signed-windows" --platform windows
+      - name: Link and run the desktop and license tests on Windows (output stays private)
+        id: check
+        if: steps.fetch.outputs.outcome == 'ready'
+        run: python scripts/private_pr_check.py run --root "$RUNNER_TEMP/sabo-signed-windows" --job windows-desktop-check
+      - name: Save private diagnostic log
+        if: always()
+        env:
+          SABO_PRIVATE_REPO_TOKEN: ${{ secrets.SABO_PRIVATE_REPO_TOKEN }}
+          PR_NUMBER: ${{ github.event.client_payload.pr_number || inputs.pr_number }}
+        run: python scripts/private_pr_check.py diagnostics --root "$RUNNER_TEMP/sabo-signed-windows" --job windows-desktop-check
+      - name: Remove private source
+        if: always()
+        run: python -c 'import os,shutil; shutil.rmtree(os.path.join(os.environ["RUNNER_TEMP"],"sabo-signed-windows"),ignore_errors=True)'
+
+  report:
+    needs: [start, contracts-and-paths, windows-scripts-tests, windows-desktop-check]
+    if: always()
+    runs-on: ubuntu-24.04
+    environment: private-build
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Report the result to the private pull request
+        env:
+          SABO_PRIVATE_REPO_TOKEN: ${{ secrets.SABO_PRIVATE_REPO_TOKEN }}
+          PR_NUMBER: ${{ github.event.client_payload.pr_number || inputs.pr_number }}
+          HEAD_SHA: ${{ needs.start.outputs.head_sha }}
+          START_STATE: ${{ needs.start.outputs.state }}
+          RESULT_CONTRACTS: ${{ needs.contracts-and-paths.result }}
+          STAGE_CONTRACTS: ${{ needs.contracts-and-paths.outputs.stage }}
+          RESULT_SCRIPTS: ${{ needs.windows-scripts-tests.result }}
+          STAGE_SCRIPTS: ${{ needs.windows-scripts-tests.outputs.stage }}
+          RESULT_DESKTOP: ${{ needs.windows-desktop-check.result }}
+          STAGE_DESKTOP: ${{ needs.windows-desktop-check.outputs.stage }}
+        run: python scripts/private_pr_check.py report
