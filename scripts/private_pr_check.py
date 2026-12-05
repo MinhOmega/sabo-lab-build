@@ -52,6 +52,8 @@ LICENSE_TESTS = ['cargo', 'test', '--locked', '--lib', '--features', 'commercial
 PRIVATE_URL = 'https://github.com/' + builder.REPOSITORY + '.git'
 HEAD = re.compile(r'[0-9a-f]{40}')
 REF = re.compile(r'main|release/[0-9A-Za-z._/-]+')
+# Only to satisfy `git merge --no-commit`; the check never makes a commit.
+MERGE_IDENTITY = ('sabo-pr-check', 'sabo-pr-check@localhost')
 REVIEWED_CHANGE = re.compile(r'(?m)^Reviewed-Test-Change: *(docs/TEST-CONTRACT-CHANGES\.md#[^ \t\r\n]+)')
 STAGE = re.compile(r'[a-z0-9-]{1,40}')
 
@@ -186,8 +188,13 @@ def git_environment(root):
     for key in [k for k in env if k.upper().startswith('GIT_')]:
         del env[key]
     identity = base64.b64encode(('x-access-token:' + builder.token()).encode()).decode()
-    env.update(GIT_CONFIG_COUNT='1', GIT_CONFIG_KEY_0='http.extraheader',
-               GIT_CONFIG_VALUE_0='AUTHORIZATION: basic ' + identity, GIT_TERMINAL_PROMPT='0')
+    # `git merge --no-commit` reads an identity although it makes no commit, and a
+    # runner account without a full name (GitHub ubuntu) refuses the merge.
+    env.update(GIT_CONFIG_COUNT='3', GIT_CONFIG_KEY_0='http.extraheader',
+               GIT_CONFIG_VALUE_0='AUTHORIZATION: basic ' + identity,
+               GIT_CONFIG_KEY_1='user.name', GIT_CONFIG_VALUE_1='MERGE_IDENTITY[0]',
+               GIT_CONFIG_KEY_2='user.email', GIT_CONFIG_VALUE_2=MERGE_IDENTITY[1],
+               GIT_TERMINAL_PROMPT='0')
     return env
 
 

@@ -156,7 +156,11 @@ class PrivatePullRequestCheckTests(unittest.TestCase):
             env = check.git_environment(pathlib.Path('/fixture-root'))
         identity = base64.b64encode(('x-access-token:' + TOKEN).encode()).decode()
         self.assertEqual(env['GIT_CONFIG_VALUE_0'], 'AUTHORIZATION: basic ' + identity)
-        self.assertEqual((env['GIT_CONFIG_COUNT'], env['GIT_CONFIG_KEY_0']), ('1', 'http.extraheader'))
+        self.assertEqual((env['GIT_CONFIG_COUNT'], env['GIT_CONFIG_KEY_0']), ('3', 'http.extraheader'))
+        # `git merge --no-commit` refuses to run without a name (GitHub ubuntu runners have none).
+        self.assertEqual([(env['GIT_CONFIG_KEY_1'], env['GIT_CONFIG_VALUE_1']),
+                          (env['GIT_CONFIG_KEY_2'], env['GIT_CONFIG_VALUE_2'])],
+                         [('user.name', 'sabo-pr-check'), ('user.email', 'sabo-pr-check@localhost')])
         # The raw token is nowhere in the environment or the command line: only its basic-auth form is.
         self.assertEqual([key for key, value in env.items() if TOKEN in str(value)], [])
         for key in (*leaked, 'SABO_PRIVATE_REPO_TOKEN'):
