@@ -92,8 +92,9 @@ def dependency_config(source):
         if any(p in path.relative_to(source).parts for p in ('target', 'vendor', 'node_modules')):
             continue
         data = tomllib.loads(path.read_text(encoding='utf-8'))
+        # Members inherit pins and features from the root [workspace] table.
         result[str(path.relative_to(source))] = {k: v for k, v in data.items()
-            if k in ('dependencies', 'dev-dependencies', 'build-dependencies', 'target', 'features', 'profile', 'patch')}
+            if k in ('dependencies', 'dev-dependencies', 'build-dependencies', 'target', 'features', 'profile', 'patch', 'workspace')}
     for relative in ('crates/sabo-bootstrap/native/frida-runtime.json',):
         path = source / relative
         if path.is_file():
