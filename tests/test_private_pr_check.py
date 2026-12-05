@@ -190,7 +190,9 @@ class PrivatePullRequestCheckTests(unittest.TestCase):
             git(remote, 'commit', '-q', '-m', 'main moved on')
             env = check.git_environment(root)
             with (folder / 'git.log').open('wb') as log:
-                self.assertEqual(check.merge_pull_request(folder / 'trimmed', remote.as_uri(), head, 'main', env, log, trim=True), 'ready')
+                outcome = check.merge_pull_request(folder / 'trimmed', remote.as_uri(), head, 'main', env, log, trim=True)
+                # The folder is gone when the test ends: a failure must carry git's own words.
+                self.assertEqual(outcome, 'ready', (folder / 'git.log').read_text(errors='replace'))
                 merged = folder / 'trimmed'
                 self.assertTrue((merged / 'apps' / 'feature.txt').is_file())
                 self.assertTrue((merged / 'docs' / 'base.txt').is_file())
