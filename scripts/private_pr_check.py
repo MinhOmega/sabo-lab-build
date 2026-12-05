@@ -190,11 +190,11 @@ def git_environment(root):
     identity = base64.b64encode(('x-access-token:' + builder.token()).encode()).decode()
     # `git merge --no-commit` reads an identity although it makes no commit, and a
     # runner account without a full name (GitHub ubuntu) refuses the merge.
-    env.update(GIT_CONFIG_COUNT='3', GIT_CONFIG_KEY_0='http.extraheader',
-               GIT_CONFIG_VALUE_0='AUTHORIZATION: basic ' + identity,
-               GIT_CONFIG_KEY_1='user.name', GIT_CONFIG_VALUE_1='MERGE_IDENTITY[0]',
-               GIT_CONFIG_KEY_2='user.email', GIT_CONFIG_VALUE_2=MERGE_IDENTITY[1],
-               GIT_TERMINAL_PROMPT='0')
+    env.update({'GIT_CONFIG_COUNT': '3', 'GIT_CONFIG_KEY_0': 'http.extraheader',
+                'GIT_CONFIG_VALUE_0': 'AUTHORIZATION: basic ' + identity,
+                'GIT_CONFIG_KEY_1': 'user.name', 'GIT_CONFIG_VALUE_1': MERGE_IDENTITY[0],
+                'GIT_CONFIG_KEY_2': 'user.email', 'GIT_CONFIG_VALUE_2': MERGE_IDENTITY[1],
+                'GIT_TERMINAL_PROMPT': '0'})
     return env
 
 
