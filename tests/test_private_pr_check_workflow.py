@@ -18,6 +18,9 @@ import private_pr_check as check
 WORKFLOW = ROOT / '.github' / 'workflows' / 'private-pr-check.yml'
 CHECKOUT = '3d3c42e5aac5ba805825da76410c181273ba90b1'
 DESKTOP = 'windows-desktop-check'
+LICENSE = 'license-service-tests'
+LICENSE_RUN = 'private_pr_check.py run --root "$RUNNER_TEMP/sabo-pr-check" --job license-service-tests'
+SETUP_NODE = 'actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1'
 RUN = 'private_pr_check.py run --root "$RUNNER_TEMP/sabo-signed-windows" --job windows-desktop-check'
 FETCH = 'private_pr_check.py fetch'
 CACHE = 'private_cache.py restore'
@@ -125,6 +128,27 @@ def problems(text):
             for step in steps(body):
                 if 'private_pr_check.py diagnostics' in step and 'if: always()' not in step:
                     found.append('a failed check leaves no private log')
+    report = job(text, 'report') or ''
+    for name in check.JOBS:
+        if 'RESULT_' + check.SUFFIX[name] + ': ${{ needs.' + name + '.result }}' not in report:
+            found.append('the report does not read the result of ' + name)
+    body = job(text, LICENSE)
+    if body is None:
+        return found + ['job missing']
+    if not re.search(r'(?m)^    runs-on: ubuntu-24\.04[ \t]*$', body):
+        found.append(LICENSE + ' does not run on ubuntu-24.04')
+    if SETUP_NODE not in body or 'node-version: 24' not in body or 'package-manager-cache: false' not in body:
+        found.append(LICENSE + ' does not pin Node 24 without a public cache')
+    if re.search(r'(?m)^\s+continue-on-error:', body):
+        found.append(LICENSE + ' may fail silently')
+    if LICENSE_RUN not in body:
+        found.append('the job does not run the license service tests')
+    for step in steps(body):
+        if 'private_pr_check.py run' in step and 'secrets.' in step:
+            found.append('the step that runs private tests holds the token')
+    places = [body.find(needle) for needle in (SETUP_NODE, FETCH, LICENSE_RUN)]
+    if -1 in places or places != sorted(places):
+        found.append(LICENSE + ' must set up Node and fetch the source before the tests run')
     body = job(text, DESKTOP)
     if body is None:
         return found + ['job missing']
@@ -145,7 +169,8 @@ def problems(text):
         found.append(SOURCE_ORDER)
     if not re.search(r'(?m)^  report:\n(?:    [^\n]*\n)*?    if: always\(\)$', text):
         found.append('a failed check must still be reported')
-    if 'needs: [start, contracts-and-paths, windows-scripts-tests, windows-desktop-check]' not in text:
+    needs = re.search(r'(?m)^  report:\n(?:    [^\n]*\n)*?    needs: \[([^\]\n]*)\][ \t]*$', text)
+    if not needs or sorted(part.strip() for part in needs.group(1).split(',')) != sorted(('start', *check.JOBS)):
         found.append('the report must wait for every job')
     return found
 
@@ -155,7 +180,7 @@ class PrivatePullRequestCheckWorkflowTests(unittest.TestCase):
         text = WORKFLOW.read_text(encoding='utf-8')
         self.assertEqual(problems(text), [])
         self.assertEqual(plan_problems(check.commands(DESKTOP, {'baseRef': 'main'})), [])
-        self.assertEqual(text.count('uses: actions/checkout@' + CHECKOUT), 5)
+        self.assertEqual(text.count('uses: actions/checkout@' + CHECKOUT), 6)
 
     def test_each_way_of_weaking_the_job_is_reported(self):
         text = WORKFLOW.read_text(encoding='utf-8')
@@ -182,6 +207,28 @@ class PrivatePullRequestCheckWorkflowTests(unittest.TestCase):
         renamed = text.replace('  ' + DESKTOP + ':\n', '  ' + DESKTOP + '-renamed:\n', 1)
         self.assertIn('job missing', problems(renamed))
 
+    def test_each_way_of_weakening_the_license_service_job_is_reported(self):
+        text = WORKFLOW.read_text(encoding='utf-8')
+        for old, new, reason in (
+                ('runs-on: ubuntu-24.04', 'runs-on: ubuntu-latest', LICENSE + ' does not run on ubuntu-24.04'),
+                ('node-version: 24', 'node-version: 20', LICENSE + ' does not pin Node 24 without a public cache'),
+                ('package-manager-cache: false', 'package-manager-cache: true', LICENSE + ' does not pin Node 24 without a public cache'),
+                ('\n', '\n    continue-on-error: true\n', LICENSE + ' may fail silently'),
+                (LICENSE_RUN, LICENSE_RUN.replace(LICENSE, 'contracts-and-paths'), 'the job does not run the license service tests'),
+                ('        run: python scripts/' + LICENSE_RUN, TOKEN_LINE + '        run: python scripts/' + LICENSE_RUN,
+                 'the step that runs private tests holds the token'),
+                (FETCH, 'echo fetched', LICENSE + ' must set up Node and fetch the source before the tests run'),
+                ('    environment: private-build\n    timeout-minutes: 30', '    timeout-minutes: 30',
+                 LICENSE + ' runs without the private-build environment'),
+                ('Remove private source\n        if: always()', 'Remove private source', CLEANUP),
+                ('Save private diagnostic log\n        if: always()\n', 'Save private diagnostic log\n',
+                 'a failed check leaves no private log'),
+        ):
+            with self.subTest(reason=reason):
+                self.assertIn(reason, problems(weakened(text, LICENSE, old, new)))
+        renamed = text.replace('  ' + LICENSE + ':\n', '  ' + LICENSE + '-renamed:\n', 1)
+        self.assertIn('job missing', problems(renamed))
+
     def test_each_way_of_weaking_the_dispatch_or_the_report_is_reported(self):
         text = WORKFLOW.read_text(encoding='utf-8')
         for old, new, reason in (
@@ -195,8 +242,12 @@ class PrivatePullRequestCheckWorkflowTests(unittest.TestCase):
                  'a failed check must still be reported'),
                 ('Save private diagnostic log\n        if: always()\n', 'Save private diagnostic log\n',
                  'a failed check leaves no private log'),
-                ('needs: [start, contracts-and-paths, windows-scripts-tests, windows-desktop-check]', 'needs: [start]',
+                ('needs: [start, contracts-and-paths, windows-scripts-tests, windows-desktop-check, license-service-tests]',
+                 'needs: [start]', 'the report must wait for every job'),
+                (', windows-desktop-check, license-service-tests]', ', windows-desktop-check]',
                  'the report must wait for every job'),
+                ('          RESULT_LICENSE: ${{ needs.license-service-tests.result }}\n', '',
+                 'the report does not read the result of license-service-tests'),
         ):
             with self.subTest(reason=reason):
                 self.assertIn(reason, problems(text.replace(old, new, 1)))

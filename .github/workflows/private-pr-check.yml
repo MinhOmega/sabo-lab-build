@@ -2,7 +2,8 @@ name: Private pull request check
 run-name: 'PR #${{ github.event.client_payload.pr_number || inputs.pr_number || github.run_id }} check ${{ github.event.client_payload.head_short }}'
 # The private repository keeps no check of its own: it only dispatches this
 # workflow. The three jobs of its former quality gate run here, against the
-# private pull request merged with its base. Detailed output never reaches this
+# private pull request merged with its base, plus the license service tests
+# (Worker + admin CLI) that gate never ran. Detailed output never reaches this
 # public repository: it goes to a private draft release in the source repository.
 on:
   repository_dispatch:
@@ -171,8 +172,50 @@ jobs:
         if: always()
         run: python -c 'import os,shutil; shutil.rmtree(os.path.join(os.environ["RUNNER_TEMP"],"sabo-signed-windows"),ignore_errors=True)'
 
+  # services/license: the Worker tests (Miniflare, Node 24) and the admin CLI tests (Python). Linux only:
+  # they touch no Windows code path, and the Keychain integration tests stay opt-in (skipped here).
+  license-service-tests:
+    needs: start
+    if: needs.start.outputs.state == 'ready'
+    runs-on: ubuntu-24.04
+    environment: private-build
+    timeout-minutes: 30
+    outputs:
+      stage: ${{ steps.check.outputs.failed || steps.fetch.outputs.outcome }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Fetch the private pull request merged with its base
+        id: fetch
+        env:
+          SABO_PRIVATE_REPO_TOKEN: ${{ secrets.SABO_PRIVATE_REPO_TOKEN }}
+          PR_NUMBER: ${{ github.event.client_payload.pr_number || inputs.pr_number }}
+          HEAD_SHA: ${{ needs.start.outputs.head_sha }}
+          BASE_REF: ${{ needs.start.outputs.base_ref }}
+          BASE_SHA: ${{ needs.start.outputs.base_sha }}
+          REVIEWED_CHANGE: ${{ needs.start.outputs.reviewed_change }}
+        run: python scripts/private_pr_check.py fetch --root "$RUNNER_TEMP/sabo-pr-check" --job license-service-tests
+      - name: Run the license Worker and CLI tests (output stays private)
+        id: check
+        if: steps.fetch.outputs.outcome == 'ready'
+        run: python scripts/private_pr_check.py run --root "$RUNNER_TEMP/sabo-pr-check" --job license-service-tests
+      - name: Save private diagnostic log
+        if: always()
+        env:
+          SABO_PRIVATE_REPO_TOKEN: ${{ secrets.SABO_PRIVATE_REPO_TOKEN }}
+          PR_NUMBER: ${{ github.event.client_payload.pr_number || inputs.pr_number }}
+        run: python scripts/private_pr_check.py diagnostics --root "$RUNNER_TEMP/sabo-pr-check" --job license-service-tests
+      - name: Remove private source
+        if: always()
+        run: python -c 'import os,shutil; shutil.rmtree(os.path.join(os.environ["RUNNER_TEMP"],"sabo-pr-check"),ignore_errors=True)'
+
   report:
-    needs: [start, contracts-and-paths, windows-scripts-tests, windows-desktop-check]
+    needs: [start, contracts-and-paths, windows-scripts-tests, windows-desktop-check, license-service-tests]
     if: always()
     runs-on: ubuntu-24.04
     environment: private-build
@@ -193,4 +236,6 @@ jobs:
           STAGE_SCRIPTS: ${{ needs.windows-scripts-tests.outputs.stage }}
           RESULT_DESKTOP: ${{ needs.windows-desktop-check.result }}
           STAGE_DESKTOP: ${{ needs.windows-desktop-check.outputs.stage }}
+          RESULT_LICENSE: ${{ needs.license-service-tests.result }}
+          STAGE_LICENSE: ${{ needs.license-service-tests.outputs.stage }}
         run: python scripts/private_pr_check.py report

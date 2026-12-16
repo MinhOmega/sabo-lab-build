@@ -101,7 +101,7 @@ class PrivatePullRequestCheckTests(unittest.TestCase):
     def test_report_result_names_the_failed_stage_of_each_job(self):
         state, description = check.report_result(results())
         self.assertEqual(state, 'success')
-        self.assertIn('All 3 jobs passed', description)
+        self.assertIn('All 4 jobs passed', description)
         failed = results()
         failed['contracts-and-paths'] = ('failure', 'baseline-append-only')
         failed['windows-desktop-check'] = ('failure', 'desktop-tests')
@@ -147,6 +147,15 @@ class PrivatePullRequestCheckTests(unittest.TestCase):
         self.assertEqual(desktop[2][1], ['cargo', 'test', '--locked', '--lib', '--features', 'commercial-license',
                                          '--manifest-path', 'apps/desktop/src-tauri/Cargo.toml', 'license::tests'])
         self.assertEqual(check.PLATFORM['windows-desktop-check'], 'windows')
+        license_service = check.commands('license-service-tests', request)
+        self.assertEqual([label for label, _, _ in license_service],
+                         ['license-npm-install', 'license-worker-tests', 'license-cli-tests'])
+        self.assertEqual(license_service[0][1], ['npm', 'ci', '--prefix', 'services/license', '--no-audit', '--no-fund',
+                                                 '--ignore-scripts'])
+        self.assertEqual(license_service[1][1], ['npm', '--prefix', 'services/license', 'test'])
+        self.assertEqual(license_service[2][1][1:], ['-B', '-m', 'unittest', 'discover', '-s', 'services/license/tests',
+                                                     '-p', '*_test.py'])
+        self.assertEqual((check.PLATFORM['license-service-tests'], check.SUFFIX['license-service-tests']), ('linux', 'LICENSE'))
         with self.assertRaises(builder.SafeError):
             check.commands('release', request)
 
@@ -343,7 +352,8 @@ class PrivatePullRequestCheckTests(unittest.TestCase):
     def test_report_posts_a_status_then_falls_back_to_a_rolling_comment(self):
         ready = {'PR_NUMBER': '349', 'HEAD_SHA': HEAD, 'START_STATE': 'ready',
                  'RESULT_CONTRACTS': 'success', 'STAGE_CONTRACTS': 'ready',
-                 'RESULT_SCRIPTS': 'success', 'RESULT_DESKTOP': 'failure', 'STAGE_DESKTOP': 'desktop-tests'}
+                 'RESULT_SCRIPTS': 'success', 'RESULT_DESKTOP': 'failure', 'STAGE_DESKTOP': 'desktop-tests',
+                 'RESULT_LICENSE': 'success', 'STAGE_LICENSE': ''}
         with mock.patch.dict(os.environ, {'GITHUB_RUN_ID': '4242'}), mock.patch.object(check, 'prune') as prune, \
                 mock.patch.object(builder, 'api') as api, mock.patch('builtins.print') as output:
             self.assertEqual(check.report(ready), 0)
