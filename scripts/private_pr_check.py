@@ -26,11 +26,11 @@ import builder
 import build_runtime
 import signed_release as signed
 
-JOBS = ('contracts-and-paths', 'windows-scripts-tests', 'windows-desktop-check')
+JOBS = ('contracts-and-paths', 'windows-scripts-tests', 'windows-desktop-check', 'license-service-tests')
 SUFFIX = {'contracts-and-paths': 'CONTRACTS', 'windows-scripts-tests': 'SCRIPTS',
-          'windows-desktop-check': 'DESKTOP'}
+          'windows-desktop-check': 'DESKTOP', 'license-service-tests': 'LICENSE'}
 PLATFORM = {'contracts-and-paths': 'linux', 'windows-scripts-tests': 'windows',
-            'windows-desktop-check': 'windows'}
+            'windows-desktop-check': 'windows', 'license-service-tests': 'linux'}
 CONTEXT = 'sabo-lab-build/pr-check'
 COMMENT_MARKER = '<!-- sabo-lab-build/pr-check -->'
 DIAGNOSTIC_NAME = 'Pull request check '
@@ -49,6 +49,11 @@ DESKTOP = 'apps/desktop/src-tauri/Cargo.toml'
 LIB_TESTS = ['cargo', 'test', '--locked', '--lib', '--manifest-path', DESKTOP]
 LICENSE_TESTS = ['cargo', 'test', '--locked', '--lib', '--features', 'commercial-license',
                  '--manifest-path', DESKTOP, 'license::tests']
+# The license Worker (Miniflare `node --test`) and its admin CLIs (Python unittest). The builder
+# never packages services/license, so no release stage ran these before the pull request check did.
+LICENSE_SERVICE = 'services/license'
+LICENSE_NPM_INSTALL = ['npm', 'ci', '--prefix', LICENSE_SERVICE, '--no-audit', '--no-fund', '--ignore-scripts']
+LICENSE_WORKER_TESTS = ['npm', '--prefix', LICENSE_SERVICE, 'test']
 PRIVATE_URL = 'https://github.com/' + builder.REPOSITORY + '.git'
 HEAD = re.compile(r'[0-9a-f]{40}')
 REF = re.compile(r'main|release/[0-9A-Za-z._/-]+')
@@ -143,7 +148,8 @@ def report_result(results):
         return None
     failed = [(job, stages[job]) for job in JOBS if stages[job][0] != 'success']
     if not failed:
-        return 'success', 'All 3 jobs passed: contracts, Windows scripts tests, Windows desktop tests.'
+        return 'success', ('All 4 jobs passed: contracts, Windows scripts tests, Windows desktop tests, '
+                           'license service tests.')
     return 'failure', 'Failed: ' + '; '.join(
         job + ' (' + (stage or result) + ')' for job, (result, stage) in failed)
 
@@ -172,6 +178,12 @@ def commands(job, request):
             ('assets', [python, 'scripts/prepare-assets.py'], 1200),
             ('desktop-tests', LIB_TESTS, 4500),
             ('license-tests', LICENSE_TESTS, 4500)]
+    if job == 'license-service-tests':
+        return [
+            ('license-npm-install', LICENSE_NPM_INSTALL, 900),
+            ('license-worker-tests', LICENSE_WORKER_TESTS, 1800),
+            ('license-cli-tests', [python, '-B', '-m', 'unittest', 'discover', '-s', LICENSE_SERVICE + '/tests',
+                                   '-p', '*_test.py'], 900)]
     raise builder.SafeError('PR_JOB_UNKNOWN')
 
 
