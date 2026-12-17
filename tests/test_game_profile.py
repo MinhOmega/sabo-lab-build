@@ -117,7 +117,8 @@ class PublishGateTests(unittest.TestCase):
                 mock.patch.object(gp, 'reviewed_pull_request', lambda sha: ({'number': 7}, ['apps/desktop/src-tauri/agent/profiles/a.json'])), \
                 mock.patch.object(gp.Work, 'checkout', lambda self, sha: None), \
                 mock.patch.object(gp.Work, 'python', python), \
-                mock.patch.object(gp, 'save_diagnostics', lambda *a: None):
+                mock.patch.object(gp, 'save_diagnostics', lambda *a: None), \
+                mock.patch.object(gp, 'close_issues', lambda files: []):
             info = gp.publish(pathlib.Path(tmp), SHA)
         self.assertEqual(info['state'], 'published', info)
         self.assertEqual([(script, sub) for script, sub, _, _ in calls], [
@@ -128,6 +129,20 @@ class PublishGateTests(unittest.TestCase):
             has_key = (child or {}).get('GAME_PROFILE_SIGNING_KEY') == 'PEM-TEST'
             self.assertEqual(has_key, sub == 'sign', (script, sub))
             self.assertNotIn('token-test', ' '.join((child or {}).values()), 'no private script gets the token')
+
+    def test_alert_issues_of_published_builds_are_closed(self):
+        issues = [{'number': 3, 'title': 'Game 1.5.62 (10562)'}, {'number': 4, 'title': 'Game 1.5.63 (10563)'},
+                  {'number': 5, 'title': 'Game 1.5.62 (10562)', 'pull_request': {}}]
+        stack, api = patched({r'/issues\?state=open': issues, r'/issues/3/comments': {}, r'/issues/3$': {}})
+        with stack:
+            closed = gp.close_issues(['apps/desktop/src-tauri/agent/profiles/1.5.62/x86_64.0123456789ab.json',
+                                      'apps/desktop/src-tauri/agent/profiles/1.5.63/REPORT.md'])
+        self.assertEqual(closed, [3])
+        self.assertIn(('PATCH', '/repos/MinhOmega/sabo-lab-next/issues/3'), api.calls)
+        stack, api = patched({})
+        with stack:
+            self.assertEqual(gp.close_issues(['apps/desktop/src-tauri/agent/renames/10562.json']), [])
+        self.assertEqual(api.calls, [])
 
     def test_public_output_is_one_line_without_private_detail(self):
         info = {'state': 'needs-code', 'stage': 'done', 'pullRequest': 9, 'source': SHA, 'versionCode': 10562}

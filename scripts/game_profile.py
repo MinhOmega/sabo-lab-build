@@ -379,6 +379,25 @@ def reviewed_pull_request(sha):
     return pull, files
 
 
+def close_issues(files):
+    """Close the open alert issues `Game <ver> (<code>)` of the builds whose profiles were published."""
+    versions = {match.group(1) for name in files
+                if (match := re.fullmatch(re.escape(PROFILES) + r'/([0-9.]{1,32})/(arm64-v8a|x86_64)\.[0-9a-f]{12}\.json', name))}
+    if not versions:
+        return []
+    closed = []
+    rows = builder.api('/repos/' + builder.REPOSITORY + '/issues?state=open&labels=game-profile&per_page=100')
+    for row in rows:
+        title = str(row.get('title') or '')
+        if 'pull_request' in row or not any(title.startswith('Game %s (' % version) for version in versions):
+            continue
+        builder.api('/repos/' + builder.REPOSITORY + '/issues/%s/comments' % row['number'], method='POST',
+                    data={'body': 'Profile đã ký và đẩy lên worker. Run: ' + check.run_url()})
+        builder.api('/repos/' + builder.REPOSITORY + '/issues/%s' % row['number'], method='PATCH', data={'state': 'closed'})
+        closed.append(row['number'])
+    return closed
+
+
 def publish(root, sha):
     if not HEAD.fullmatch(sha or ''):
         raise builder.SafeError('GAME_PUBLISH_SHA_INVALID')
@@ -406,6 +425,8 @@ def publish(root, sha):
             raise builder.SafeError('GAME_PUBLISH_WORKER_URL_INVALID')
         work.python('scripts/game_profile_publish.py', 'publish', str(signed), url, failure='GAME_PUBLISH_WORKER_FAILED')
         signed.unlink()
+        info['stage'] = 'issues'
+        info['closedIssues'] = close_issues(files)
         info.update(state='published', stage='done')
         return info
     except builder.SafeError as error:
