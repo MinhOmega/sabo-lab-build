@@ -147,7 +147,8 @@ class PublishGateTests(unittest.TestCase):
     def test_public_output_is_one_line_without_private_detail(self):
         info = {'state': 'needs-code', 'stage': 'done', 'pullRequest': 9, 'source': SHA, 'versionCode': 10562}
         out = io.StringIO()
-        with mock.patch.object(gp, 'retarget', lambda root: info), contextlib.redirect_stdout(out):
+        with mock.patch.object(gp, 'retarget', lambda root: info), mock.patch.dict('os.environ', {'CODE': '10562'}), \
+                contextlib.redirect_stdout(out):
             self.assertEqual(gp.main(['retarget', '--root', 'x']), 0)
         self.assertEqual(out.getvalue(), 'Game profile retarget: needs-code (done).\n')
         out = io.StringIO()
@@ -155,6 +156,60 @@ class PublishGateTests(unittest.TestCase):
                 contextlib.redirect_stdout(out):
             self.assertEqual(gp.main(['publish', '--root', 'x', '--sha', SHA]), 1)
         self.assertEqual(out.getvalue(), 'Game profile publish: failed (review, GAME_PUBLISH_PR_CHECK_NOT_GREEN).\n')
+
+
+class CronTests(unittest.TestCase):
+    def test_a_handled_build_stops_before_any_checkout(self):
+        value = gp.inputs(env())
+        now = gp.datetime.datetime(2026, 12, 17, 12, 0, tzinfo=gp.datetime.timezone.utc)
+        def run(releases, branches, attempts):
+            routes = {r'/branches/': {} if branches else builder.SafeError('GitHub API request failed (HTTP 404); x'),
+                      r'/releases\?per_page': attempts}
+            stack, _ = patched(routes, releases)
+            with stack:
+                return gp.handled(value, now)
+        self.assertEqual(run({'game-inputs-10562': {'draft': True}}, False, []), 'inputs cached')
+        self.assertEqual(run({}, True, []), 'branch exists')
+        old = [{'tag_name': 'game-retarget-10562-%s' % i, 'created_at': '2026-12-16T00:00:00Z'} for i in range(4)]
+        self.assertEqual(run({}, False, old), 'attempts exhausted')
+        self.assertEqual(run({}, False, [{'tag_name': 'game-retarget-10562-9', 'created_at': '2026-12-17T08:00:00Z'}]), 'recent attempt')
+        self.assertEqual(run({}, False, [{'tag_name': 'game-retarget-10562-9', 'created_at': '2026-12-17T05:00:00Z'},
+                                         {'tag_name': 'game-retarget-10561-9', 'created_at': '2026-12-17T11:00:00Z'}]), '')
+
+    def test_discover_runs_the_private_script_without_secrets_and_validates_its_answer(self):
+        seen = {}
+        def run(args, cwd, env, capture_output, timeout):
+            seen['args'], seen['env'] = args, env
+            return mock.Mock(returncode=0, stdout=b'{"versionName": "1.5.62", "versionCode": 10562, "lite": "", "ld9": "%s"}' % LD9.encode())
+        content = {'type': 'file', 'encoding': 'base64', 'content': gp.base64.b64encode(b'print(1)').decode()}
+        secrets = {'SABO_PRIVATE_REPO_TOKEN': 'token-test', 'GAME_PROFILE_SIGNING_KEY': 'PEM-TEST'}
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict('os.environ', secrets):
+            stack, _ = patched({r'/contents/scripts/apk_range.py\?ref=a+$': content})
+            with stack:
+                value = gp.discover(tmp, SHA, run)
+            self.assertEqual((pathlib.Path(tmp) / 'discover/apk_range.py').read_bytes(), b'print(1)')
+        self.assertEqual((value['CODE'], value['LD9'], value['LITE']), ('10562', LD9, ''))
+        self.assertEqual(seen['args'][-1], 'discover')
+        self.assertNotIn('token-test', ' '.join(seen['env'].values()))
+        self.assertNotIn('GAME_PROFILE_SIGNING_KEY', seen['env'])
+        bad = lambda *a, **k: mock.Mock(returncode=0, stdout=b'{"versionName": "1.5.62", "versionCode": 10562, "ld9": "https://evil.example/a.apk"}')
+        with tempfile.TemporaryDirectory() as tmp:
+            stack, _ = patched({r'/contents/': content})
+            with stack, self.assertRaises(builder.SafeError):
+                gp.discover(tmp, SHA, bad)
+
+    def test_a_cron_pass_with_nothing_new_touches_no_checkout_and_no_release(self):
+        out = io.StringIO()
+        with mock.patch.dict('os.environ', {'CODE': '', 'MODE': ''}), \
+                mock.patch.object(builder, 'ensure_private', lambda: None), \
+                mock.patch.object(builder, 'select_commit', lambda value: SHA), \
+                mock.patch.object(gp, 'discover', lambda root, sha: gp.inputs(env())), \
+                mock.patch.object(gp, 'handled', lambda value: 'inputs cached'), \
+                mock.patch.object(gp, 'Work', side_effect=AssertionError('no checkout')), \
+                mock.patch.object(gp, 'save_diagnostics', side_effect=AssertionError('no release')), \
+                contextlib.redirect_stdout(out):
+            self.assertEqual(gp.main(['retarget', '--root', 'x']), 0)
+        self.assertEqual(out.getvalue(), 'Game profile retarget: nothing new (inputs cached).\n')
 
 
 class WorkflowTests(unittest.TestCase):
@@ -186,6 +241,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn('environment:', retarget)
         self.assertEqual(sorted(set(re.findall(r'secrets\.(\w+)', retarget))), ['SABO_PRIVATE_REPO_TOKEN'])
         self.assertIn('workflow_dispatch:', retarget)
+        self.assertIn('schedule:', retarget, 'the retarget starts on its own cron: no outside token dispatches it')
+        self.assertIn('group: game-profile-retarget\n', retarget)
 
 
 if __name__ == '__main__':

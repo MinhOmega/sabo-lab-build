@@ -1,11 +1,14 @@
 name: Game profile retarget
-run-name: 'Game ${{ inputs.versionName }} (${{ inputs.versionCode }}) ${{ inputs.mode }}'
-# Dispatched by the license worker's watcher (fine-grained token on THIS repository, Actions read and
-# write only) or by hand. Reads the official APKs, retargets the private agent tables and opens a
-# data-only pull request into private main. Every input reaches the script through the environment
+run-name: ${{ github.event_name == 'schedule' && 'Game profile watch' || format('Game {0} ({1}) {2}', inputs.versionName, inputs.versionCode, inputs.mode) }}
+# Runs on its own cron (free Actions minutes on this public repository; no token of anyone else can
+# start it) and by hand. On cron it finds the newest official build itself and stops before any
+# checkout when that build was already handled. Reads the official APKs, retargets the private agent
+# tables and opens a data-only pull request into private main. Every input reaches the script through the environment
 # and is validated there. Detailed output goes to a private draft release of the source repository;
 # this public log carries one line, and no artifact is uploaded.
 on:
+  schedule:
+    - cron: '13,43 * * * *'
   workflow_dispatch:
     inputs:
       mode:
@@ -14,10 +17,10 @@ on:
         default: retarget
       versionCode:
         type: string
-        required: true
+        default: ''
       versionName:
         type: string
-        required: true
+        default: ''
       lite:
         description: Official Lite APK URL (ARM64); empty = skip this ABI
         type: string
@@ -29,7 +32,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: game-profile-retarget-${{ inputs.versionCode }}
+  group: game-profile-retarget
   cancel-in-progress: false
 
 jobs:
@@ -44,6 +47,7 @@ jobs:
       - name: Retarget (output stays private)
         env:
           SABO_PRIVATE_REPO_TOKEN: ${{ secrets.SABO_PRIVATE_REPO_TOKEN }}
+          EVENT: ${{ github.event_name }}
           MODE: ${{ inputs.mode }}
           CODE: ${{ inputs.versionCode }}
           NAME: ${{ inputs.versionName }}

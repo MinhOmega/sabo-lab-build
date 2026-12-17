@@ -3,9 +3,11 @@
 
 The private repository keeps a single workflow, so both pipelines run here:
 
-  retarget   dispatched by the license worker's watcher (or by hand): read the official APKs, run the
-             private retarget scripts against private main, cache the measured inputs in a private
-             draft release, open a data-only pull request into private main and an alert issue.
+  retarget   cron (no inputs): find the newest official build with the private `apk_range.py discover`,
+             stop before any checkout when it was already handled; or by hand (mode/version/URLs).
+             Then read the official APKs, run the private retarget scripts against private main,
+             cache the measured inputs in a private draft release, open a data-only pull request
+             into private main and an alert issue. No GitHub token of anyone else is involved.
   detect     cron: the newest private main commit under agent/profiles/ that has no publish record.
   publish    (environment game-profile-signing) re-check that commit came from a merged pull request
              whose sabo-lab-build/pr-check is green and that only touched profile data, verify every
@@ -16,6 +18,7 @@ output, the audit and the report go to a private draft release of the source rep
 Actions artifact is uploaded. The token reaches git and the API through this process only.
 """
 import argparse
+import base64
 import datetime
 import json
 import os
@@ -29,6 +32,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+import build_runtime
 import builder
 import private_pr_check as check
 
@@ -44,6 +48,8 @@ PUBLISHED = 'game-profiles-publish-'
 IDENTITY = ('sabo-game-profile', 'sabo-game-profile@users.noreply.github.com')
 ASSET_HOSTS = ('.githubusercontent.com',)
 SIGNING = ('GAME_PROFILE_SIGNING_KEY', 'GAME_PROFILE_SIGNING_KID')
+MAX_ATTEMPTS = 4
+RETRY_AFTER = datetime.timedelta(hours=6)
 
 
 def inputs(env=None):
@@ -286,8 +292,70 @@ def upsert_issue(value, status, pull_url):
                     data={'title': title, 'body': body, 'labels': ['game-profile']})
 
 
-def retarget(root):
-    value = inputs()
+def releases_with_prefix(prefix):
+    found = []
+    for page in range(1, 11):
+        rows = builder.api('/repos/' + builder.REPOSITORY + '/releases?per_page=100&page=' + str(page))
+        found += [row for row in rows if str(row.get('tag_name') or '').startswith(prefix)]
+        if len(rows) < 100:
+            return found
+    raise builder.SafeError('GAME_RETARGET_RELEASE_LOOKUP_BOUND')
+
+
+def handled(value, now=None):
+    """Why a cron pass has nothing to do for this build ('' = go). API calls only, before any checkout."""
+    code = value['CODE']
+    if builder.release_for('game-inputs-' + code) is not None:
+        return 'inputs cached'
+    if branch_exists('bot/game-profile-' + code):
+        return 'branch exists'
+    attempts = releases_with_prefix('game-retarget-%s-' % code)
+    if len(attempts) >= MAX_ATTEMPTS:
+        return 'attempts exhausted'
+    moment = now or datetime.datetime.now(datetime.timezone.utc)
+    newest = max((str(row.get('created_at') or '') for row in attempts), default='')
+    if newest and newest > (moment - RETRY_AFTER).strftime('%Y-%m-%dT%H:%M:%SZ'):
+        return 'recent attempt'
+    return ''
+
+
+def private_file(sha, path, target):
+    """One small file of private main through the contents API (no checkout)."""
+    row = builder.api('/repos/' + builder.REPOSITORY + '/contents/' + path + '?ref=' + sha)
+    if row.get('encoding') != 'base64' or row.get('type') != 'file':
+        raise builder.SafeError('GAME_RETARGET_DISCOVER_UNAVAILABLE')
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(base64.b64decode(row.get('content') or ''))
+
+
+def discover(root, sha, run=subprocess.run):
+    """The newest official build, read by the private `apk_range.py discover` (stdlib only)."""
+    script = pathlib.Path(root) / 'discover' / 'apk_range.py'
+    private_file(sha, 'scripts/apk_range.py', script)
+    env = {k: v for k, v in build_runtime.environment(pathlib.Path(root), 'linux').items() if k not in SIGNING}
+    result = run([sys.executable, '-I', str(script), 'discover'], cwd=script.parent, env=env, capture_output=True, timeout=600)
+    if result.returncode:
+        raise builder.SafeError('GAME_RETARGET_DISCOVER_FAILED')
+    try:
+        found = json.loads(result.stdout)
+    except ValueError:
+        raise builder.SafeError('GAME_RETARGET_DISCOVER_FAILED') from None
+    return inputs({'MODE': 'retarget', 'CODE': str(found.get('versionCode')), 'NAME': str(found.get('versionName')),
+                   'LITE': str(found.get('lite') or ''), 'LD9': str(found.get('ld9') or '')})
+
+
+def scheduled(root):
+    builder.ensure_private()
+    sha = builder.select_commit('')
+    value = discover(root, sha)
+    reason = handled(value)
+    if reason:
+        return {'state': 'nothing new', 'stage': reason}
+    return retarget(root, value)
+
+
+def retarget(root, value=None):
+    value = value or inputs()
     builder.ensure_private()
     work = Work(root)
     sha = builder.select_commit('')
@@ -456,7 +524,12 @@ def main(argv=None):
             builder.output_flag('sha', sha)
             print('Game profiles: %s.' % ('a new commit to publish' if sha else 'nothing new'))
             return 0
-        info = retarget(args.root) if args.command == 'retarget' else publish(args.root, args.sha)
+        if args.command == 'retarget':
+            # Cron, or a hand run without a build: discover the newest official build first.
+            cron = not (os.environ.get('CODE') or '').strip()
+            info = scheduled(args.root) if cron else retarget(args.root)
+        else:
+            info = publish(args.root, args.sha)
     except builder.SafeError as error:
         print('Game profile %s: failed (%s).' % (args.command, error))
         return 1
