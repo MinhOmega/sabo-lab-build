@@ -140,12 +140,18 @@ class PrivatePullRequestCheckTests(unittest.TestCase):
                      '-m unittest discover -s scripts/tests -p test_*.py'):
             self.assertIn(part, scripts)
         desktop = check.commands('windows-desktop-check', request)
-        self.assertEqual([label for label, _, _ in desktop], ['assets', 'desktop-tests', 'license-tests'])
+        self.assertEqual([label for label, _, _ in desktop],
+                         ['assets', 'desktop-tests', 'license-tests', 'release-check'])
         self.assertEqual(desktop[0][1][1:], ['scripts/prepare-assets.py'])
         self.assertEqual(desktop[1][1], ['cargo', 'test', '--locked', '--lib', '--manifest-path',
                                          'apps/desktop/src-tauri/Cargo.toml'])
         self.assertEqual(desktop[2][1], ['cargo', 'test', '--locked', '--lib', '--features', 'commercial-license',
                                          '--manifest-path', 'apps/desktop/src-tauri/Cargo.toml', 'license::tests'])
+        # Same features and profile as the released app, without cfg(test): lints such as
+        # dead_code under the crate's deny(warnings) fail here instead of in release Verify.
+        self.assertEqual(desktop[3][1], ['cargo', 'check', '--locked', '--release', '--features',
+                                         'commercial-license', '--manifest-path', 'apps/desktop/src-tauri/Cargo.toml'])
+        self.assertNotIn('test', desktop[3][1])
         self.assertEqual(check.PLATFORM['windows-desktop-check'], 'windows')
         license_service = check.commands('license-service-tests', request)
         self.assertEqual([label for label, _, _ in license_service],

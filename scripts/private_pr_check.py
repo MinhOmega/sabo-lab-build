@@ -49,6 +49,12 @@ DESKTOP = 'apps/desktop/src-tauri/Cargo.toml'
 LIB_TESTS = ['cargo', 'test', '--locked', '--lib', '--manifest-path', DESKTOP]
 LICENSE_TESTS = ['cargo', 'test', '--locked', '--lib', '--features', 'commercial-license',
                  '--manifest-path', DESKTOP, 'license::tests']
+# The released app is a non-test `--release --features commercial-license` build of a crate with
+# `#![deny(warnings)]`: an item used only from cfg(test) is dead code there and fails Verify,
+# while every test stage above compiles cfg(test) and cannot see it (seen in the 1.1.12 release verification).
+# `cargo check` runs the same lints without codegen, so the check stays well under a full build.
+RELEASE_CHECK = ['cargo', 'check', '--locked', '--release', '--features', 'commercial-license',
+                 '--manifest-path', DESKTOP]
 # The license Worker (Miniflare `node --test`) and its admin CLIs (Python unittest). The builder
 # never packages services/license, so no release stage ran these before the pull request check did.
 LICENSE_SERVICE = 'services/license'
@@ -177,7 +183,8 @@ def commands(job, request):
         return [
             ('assets', [python, 'scripts/prepare-assets.py'], 1200),
             ('desktop-tests', LIB_TESTS, 4500),
-            ('license-tests', LICENSE_TESTS, 4500)]
+            ('license-tests', LICENSE_TESTS, 4500),
+            ('release-check', RELEASE_CHECK, 3600)]
     if job == 'license-service-tests':
         return [
             ('license-npm-install', LICENSE_NPM_INSTALL, 900),
