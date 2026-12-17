@@ -141,16 +141,16 @@ class PrivatePullRequestCheckTests(unittest.TestCase):
             self.assertIn(part, scripts)
         desktop = check.commands('windows-desktop-check', request)
         self.assertEqual([label for label, _, _ in desktop],
-                         ['assets', 'desktop-tests', 'license-tests', 'release-check'])
+                         ['assets', 'desktop-tests', 'license-tests', 'release-build'])
         self.assertEqual(desktop[0][1][1:], ['scripts/prepare-assets.py'])
         self.assertEqual(desktop[1][1], ['cargo', 'test', '--locked', '--lib', '--manifest-path',
                                          'apps/desktop/src-tauri/Cargo.toml'])
         self.assertEqual(desktop[2][1], ['cargo', 'test', '--locked', '--lib', '--features', 'commercial-license',
                                          '--manifest-path', 'apps/desktop/src-tauri/Cargo.toml', 'license::tests'])
-        # Same features and profile as the released app, without cfg(test): lints such as
-        # dead_code under the crate's deny(warnings) fail here instead of in release Verify.
-        self.assertEqual(desktop[3][1], ['cargo', 'check', '--locked', '--release', '--features',
-                                         'commercial-license', '--manifest-path', 'apps/desktop/src-tauri/Cargo.toml'])
+        # The released configuration without cfg(test): lints such as dead_code under the crate's
+        # deny(warnings) fail here instead of in release verification.
+        self.assertEqual(desktop[3][1], ['cargo', 'build', '--locked', '--release', '--target', 'x86_64-pc-windows-msvc',
+                                         '--features', 'commercial-license', '--manifest-path', 'apps/desktop/src-tauri/Cargo.toml'])
         self.assertNotIn('test', desktop[3][1])
         self.assertEqual(check.PLATFORM['windows-desktop-check'], 'windows')
         license_service = check.commands('license-service-tests', request)
