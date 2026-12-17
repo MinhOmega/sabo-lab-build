@@ -1,0 +1,55 @@
+name: Game profile retarget
+run-name: 'Game ${{ inputs.versionName }} (${{ inputs.versionCode }}) ${{ inputs.mode }}'
+# Dispatched by the license worker's watcher (fine-grained token on THIS repository, Actions read and
+# write only) or by hand. Reads the official APKs, retargets the private agent tables and opens a
+# data-only pull request into private main. Every input reaches the script through the environment
+# and is validated there. Detailed output goes to a private draft release of the source repository;
+# this public log carries one line, and no artifact is uploaded.
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        options: [retarget, seed]
+        default: retarget
+      versionCode:
+        type: string
+        required: true
+      versionName:
+        type: string
+        required: true
+      lite:
+        description: Official Lite APK URL (ARM64); empty = skip this ABI
+        type: string
+        default: ''
+      ld9:
+        description: Official LD9 APK URL (x86_64); empty = skip this ABI
+        type: string
+        default: ''
+permissions:
+  contents: read
+concurrency:
+  group: game-profile-retarget-${{ inputs.versionCode }}
+  cancel-in-progress: false
+
+jobs:
+  retarget:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Retarget (output stays private)
+        env:
+          SABO_PRIVATE_REPO_TOKEN: ${{ secrets.SABO_PRIVATE_REPO_TOKEN }}
+          MODE: ${{ inputs.mode }}
+          CODE: ${{ inputs.versionCode }}
+          NAME: ${{ inputs.versionName }}
+          LITE: ${{ inputs.lite }}
+          LD9: ${{ inputs.ld9 }}
+        run: python scripts/game_profile.py retarget --root "$RUNNER_TEMP/sabo-game-profile"
+      - name: Remove private source
+        if: always()
+        run: python -c 'import os,shutil; shutil.rmtree(os.path.join(os.environ["RUNNER_TEMP"],"sabo-game-profile"),ignore_errors=True)'

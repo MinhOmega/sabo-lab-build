@@ -1,0 +1,177 @@
+"""Game profile retarget/publish orchestration (public part): inputs, review gates, what reaches the
+public log and the workflows. No private access: the GitHub API and the private checkout are faked."""
+import contextlib
+import io
+import pathlib
+import re
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'scripts'))
+import builder  # noqa: E402
+import game_profile as gp  # noqa: E402
+
+WORKFLOWS = ROOT / '.github/workflows'
+SHA = 'a' * 40
+HEAD = 'b' * 40
+LD9 = 'https://cdnv2.kiemhieptinh1.vn/jxbqplayer/APKs/261215/KHT1M_LD9.apk'
+
+
+def env(**change):
+    value = {'MODE': 'retarget', 'CODE': '10562', 'NAME': '1.5.62', 'LITE': '', 'LD9': LD9}
+    value.update(change)
+    return value
+
+
+class InputTests(unittest.TestCase):
+    def test_watcher_inputs_are_validated_before_use(self):
+        self.assertEqual(gp.inputs(env())['LD9'], LD9)
+        self.assertEqual(gp.inputs(env(MODE='seed', CODE='10561', NAME='1.5.61'))['MODE'], 'seed')
+        for bad in (env(MODE='build'), env(CODE='1056'), env(CODE='10562; rm -rf /'), env(NAME='1.5.62 x'),
+                    env(LD9='http://cdnv2.kiemhieptinh1.vn/a.apk'), env(LD9='https://evil.example/KHT1M_LD9.apk'),
+                    env(LD9='https://kiemhieptinh1.vn.evil.example/a.apk'), env(LD9='https://cdnv2.kiemhieptinh1.vn/a.apk?x=$(id)'),
+                    env(LD9='')):
+            with self.assertRaises(builder.SafeError, msg=bad):
+                gp.inputs(bad)
+
+    def test_asset_downloads_follow_only_githubs_asset_host(self):
+        self.assertTrue(gp.asset_location_ok('https://objects.githubusercontent.com/x?sig=1'))
+        self.assertTrue(gp.asset_location_ok('https://release-assets.githubusercontent.com/x'))
+        for bad in ('http://objects.githubusercontent.com/x', 'https://githubusercontent.com.evil.example/x',
+                    'https://u:p@objects.githubusercontent.com/x', 'https://objects.githubusercontent.com:8443/x', 'no url'):
+            self.assertFalse(gp.asset_location_ok(bad), bad)
+
+
+class FakeApi:
+    def __init__(self, routes):
+        self.routes, self.calls = routes, []
+
+    def __call__(self, path, method='GET', data=None, **_):
+        self.calls.append((method, path))
+        for pattern, value in self.routes.items():
+            if re.search(pattern, path):
+                if isinstance(value, Exception):
+                    raise value
+                return value
+        raise AssertionError('unexpected API call ' + path)
+
+
+def patched(routes, releases=None):
+    stack = contextlib.ExitStack()
+    api = FakeApi(routes)
+    stack.enter_context(mock.patch.object(builder, 'api', api))
+    stack.enter_context(mock.patch.object(builder, 'ensure_private', lambda: None))
+    stack.enter_context(mock.patch.object(builder, 'release_for', lambda tag: (releases or {}).get(tag)))
+    return stack, api
+
+
+class PublishGateTests(unittest.TestCase):
+    def test_detect_returns_the_newest_profile_commit_without_a_publish_record(self):
+        stack, _ = patched({r'/commits\?sha=main': [{'sha': SHA}]})
+        with stack:
+            self.assertEqual(gp.detect(), SHA)
+        stack, _ = patched({r'/commits\?sha=main': [{'sha': SHA}]}, {gp.PUBLISHED + SHA[:12]: {'draft': True}})
+        with stack:
+            self.assertEqual(gp.detect(), '')
+        stack, _ = patched({r'/commits\?sha=main': []})
+        with stack:
+            self.assertEqual(gp.detect(), '')
+            self.assertEqual(gp.detect(HEAD), HEAD, 'a hand re-run names the commit')
+            with self.assertRaises(builder.SafeError):
+                gp.detect('main')
+
+    def test_only_a_merged_pull_request_with_a_green_pr_check_is_published(self):
+        merged = [{'number': 7, 'merged_at': '2026-12-17T00:00:00Z', 'base': {'ref': 'main'}, 'head': {'sha': HEAD}}]
+        files = [{'filename': 'apps/desktop/src-tauri/agent/profiles/1.5.62/x64.json'}]
+        green = {'statuses': [{'context': 'sabo-lab-build/pr-check', 'state': 'success'}]}
+        stack, _ = patched({r'/commits/a+/pulls$': merged, r'/commits/b+/status$': green, r'/pulls/7/files': files})
+        with stack:
+            pull, names = gp.reviewed_pull_request(SHA)
+        self.assertEqual((pull['number'], names), (7, [files[0]['filename']]))
+        for routes in (
+                {r'/commits/a+/pulls$': [dict(merged[0], merged_at=None)]},
+                {r'/commits/a+/pulls$': [dict(merged[0], base={'ref': 'release/1.1.13'})]},
+                {r'/commits/a+/pulls$': [], },
+                {r'/commits/a+/pulls$': merged, r'/commits/b+/status$': {'statuses': [{'context': 'sabo-lab-build/pr-check', 'state': 'pending'}]}},
+                {r'/commits/a+/pulls$': merged, r'/commits/b+/status$': {'statuses': [{'context': 'other', 'state': 'success'}]}}):
+            stack, _ = patched(routes)
+            with stack, self.assertRaises(builder.SafeError):
+                gp.reviewed_pull_request(SHA)
+
+    def test_publish_runs_the_private_checks_and_hands_the_key_to_the_signing_step_only(self):
+        calls = []
+
+        def python(self, *args, failure, stdin=None, capture=False, env=None):
+            calls.append((args[0], args[1] if len(args) > 1 else '', stdin, env))
+            if args[:2] == ('scripts/game_profile_publish.py', 'sign'):
+                pathlib.Path(args[3]).write_text('[]')
+            return b''
+
+        secrets = {'GAME_PROFILE_SIGNING_KEY': 'PEM-TEST', 'GAME_PROFILE_SIGNING_KID': 'game-profile-test',
+                   'GAME_PROFILE_WORKER_URL': 'https://license.example.com', 'SABO_PRIVATE_REPO_TOKEN': 'token-test'}
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict('os.environ', secrets), \
+                mock.patch.object(builder, 'ensure_private', lambda: None), \
+                mock.patch.object(gp, 'reviewed_pull_request', lambda sha: ({'number': 7}, ['apps/desktop/src-tauri/agent/profiles/a.json'])), \
+                mock.patch.object(gp.Work, 'checkout', lambda self, sha: None), \
+                mock.patch.object(gp.Work, 'python', python), \
+                mock.patch.object(gp, 'save_diagnostics', lambda *a: None):
+            info = gp.publish(pathlib.Path(tmp), SHA)
+        self.assertEqual(info['state'], 'published', info)
+        self.assertEqual([(script, sub) for script, sub, _, _ in calls], [
+            ('scripts/check-game-profile-pr.py', ''), ('scripts/game_profile_publish.py', 'verify'),
+            ('scripts/game_profile_publish.py', 'sign'), ('scripts/game_profile_publish.py', 'publish')])
+        self.assertEqual(calls[0][2], b'apps/desktop/src-tauri/agent/profiles/a.json\n', 'the merged PR files go through the allowlist')
+        for script, sub, _, child in calls:
+            has_key = (child or {}).get('GAME_PROFILE_SIGNING_KEY') == 'PEM-TEST'
+            self.assertEqual(has_key, sub == 'sign', (script, sub))
+            self.assertNotIn('token-test', ' '.join((child or {}).values()), 'no private script gets the token')
+
+    def test_public_output_is_one_line_without_private_detail(self):
+        info = {'state': 'needs-code', 'stage': 'done', 'pullRequest': 9, 'source': SHA, 'versionCode': 10562}
+        out = io.StringIO()
+        with mock.patch.object(gp, 'retarget', lambda root: info), contextlib.redirect_stdout(out):
+            self.assertEqual(gp.main(['retarget', '--root', 'x']), 0)
+        self.assertEqual(out.getvalue(), 'Game profile retarget: needs-code (done).\n')
+        out = io.StringIO()
+        with mock.patch.object(gp, 'publish', lambda root, sha: {'state': 'failed', 'stage': 'review', 'error': 'GAME_PUBLISH_PR_CHECK_NOT_GREEN'}), \
+                contextlib.redirect_stdout(out):
+            self.assertEqual(gp.main(['publish', '--root', 'x', '--sha', SHA]), 1)
+        self.assertEqual(out.getvalue(), 'Game profile publish: failed (review, GAME_PUBLISH_PR_CHECK_NOT_GREEN).\n')
+
+
+class WorkflowTests(unittest.TestCase):
+    def read(self, name):
+        return (WORKFLOWS / name).read_text(encoding='utf-8')
+
+    def test_no_private_data_can_reach_the_public_run(self):
+        for name in ('game-profile-retarget.yml', 'game-profile-publish.yml'):
+            text = self.read(name)
+            self.assertNotIn('upload-artifact', text, name)
+            self.assertNotIn('actions/cache', text, name)
+            self.assertNotIn('private-build', text, name)
+            self.assertIn("if: github.ref == 'refs/heads/main'", text, name)
+            self.assertIn('persist-credentials: false', text, name)
+            self.assertIn('if: always()', text if name.endswith('retarget.yml') else text.split('  publish:')[1], name)
+            for line in text.splitlines():
+                if line.strip().startswith('run:'):
+                    self.assertNotIn('${{', line, name + ': expressions reach scripts through env only')
+
+    def test_the_signing_key_is_only_in_the_publish_job_of_its_environment(self):
+        text = self.read('game-profile-publish.yml')
+        detect, publish = text.split('\n  publish:\n')
+        self.assertNotIn('environment:', detect)
+        self.assertNotIn('SIGNING', detect)
+        self.assertIn('environment: game-profile-signing', publish)
+        self.assertEqual(text.count('secrets.GAME_PROFILE_SIGNING_KEY'), 1)
+        self.assertIn('schedule:', text)
+        retarget = self.read('game-profile-retarget.yml')
+        self.assertNotIn('environment:', retarget)
+        self.assertEqual(sorted(set(re.findall(r'secrets\.(\w+)', retarget))), ['SABO_PRIVATE_REPO_TOKEN'])
+        self.assertIn('workflow_dispatch:', retarget)
+
+
+if __name__ == '__main__':
+    unittest.main()
