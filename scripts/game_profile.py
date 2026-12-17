@@ -35,6 +35,7 @@ import urllib.request
 import build_runtime
 import builder
 import private_pr_check as check
+import signed_release as signed
 
 PROFILES = 'apps/desktop/src-tauri/agent/profiles'
 RENAMES = 'apps/desktop/src-tauri/agent/renames'
@@ -50,6 +51,8 @@ ASSET_HOSTS = ('.githubusercontent.com',)
 SIGNING = ('GAME_PROFILE_SIGNING_KEY', 'GAME_PROFILE_SIGNING_KID')
 MAX_ATTEMPTS = 4
 RETRY_AFTER = datetime.timedelta(hours=6)
+WORKFLOW = 'game-profile-retarget.yml'
+AGENT = 'apps/desktop/src-tauri/agent'
 
 
 def inputs(env=None):
@@ -302,9 +305,38 @@ def releases_with_prefix(prefix):
     raise builder.SafeError('GAME_RETARGET_RELEASE_LOOKUP_BOUND')
 
 
-def handled(value, now=None):
+def backing_off(now=None):
+    """True after MAX_ATTEMPTS failed runs of this workflow within RETRY_AFTER (public API, no private
+    access): a pass that cannot even record its attempt in the private repository (token without the
+    needed permission, HTTP 403) must not retry every 30 minutes."""
+    moment = now or datetime.datetime.now(datetime.timezone.utc)
+    since = (moment - RETRY_AFTER).strftime('%Y-%m-%dT%H:%M:%SZ')
+    rows = signed.public_api('/repos/' + signed.PUBLIC + '/actions/workflows/' + WORKFLOW + '/runs?status=failure&per_page=20')
+    return sum(1 for run in rows.get('workflow_runs', []) if str(run.get('created_at') or '') > since) >= MAX_ATTEMPTS
+
+
+def bundled_or_profiled(value, sha):
+    """'bundled' when private main ships a reviewed table for this game version (REVIEWED_BUILDS),
+    'profile exists' when it already has agent/profiles/<version>/; '' otherwise. One API call."""
+    names = {str(row.get('name') or '') for row in builder.api('/repos/' + builder.REPOSITORY + '/contents/' + AGENT + '?ref=' + sha)}
+    if {'arm64-%s.json' % value['NAME'], 'x64-%s.json' % value['NAME']} & names:
+        return 'bundled'
+    try:
+        builder.api('/repos/' + builder.REPOSITORY + '/contents/' + AGENT + '/profiles/' + value['NAME'] + '?ref=' + sha)
+        return 'profile exists'
+    except builder.SafeError as error:
+        if 'HTTP 404' in str(error):
+            return ''
+        raise
+
+
+def handled(value, now=None, sha=''):
     """Why a cron pass has nothing to do for this build ('' = go). API calls only, before any checkout."""
     code = value['CODE']
+    if sha:
+        reason = bundled_or_profiled(value, sha)
+        if reason:
+            return reason
     if builder.release_for('game-inputs-' + code) is not None:
         return 'inputs cached'
     if branch_exists('bot/game-profile-' + code):
@@ -344,11 +376,13 @@ def discover(root, sha, run=subprocess.run):
                    'LITE': str(found.get('lite') or ''), 'LD9': str(found.get('ld9') or '')})
 
 
-def scheduled(root):
+def scheduled(root, cron=True):
+    if cron and backing_off():
+        return {'state': 'nothing new', 'stage': 'backing off after failures'}
     builder.ensure_private()
     sha = builder.select_commit('')
     value = discover(root, sha)
-    reason = handled(value)
+    reason = handled(value, sha=sha)
     if reason:
         return {'state': 'nothing new', 'stage': reason}
     return retarget(root, value)
@@ -527,11 +561,14 @@ def main(argv=None):
         if args.command == 'retarget':
             # Cron, or a hand run without a build: discover the newest official build first.
             cron = not (os.environ.get('CODE') or '').strip()
-            info = scheduled(args.root) if cron else retarget(args.root)
+            info = scheduled(args.root, os.environ.get('EVENT') == 'schedule') if cron else retarget(args.root)
         else:
             info = publish(args.root, args.sha)
     except builder.SafeError as error:
         print('Game profile %s: failed (%s).' % (args.command, error))
+        return 1
+    except Exception as error:  # noqa: BLE001 — never a traceback (paths, values) in the public log
+        print('Game profile %s: failed (%s).' % (args.command, type(error).__name__))
         return 1
     # One public line: state, stage and the error code; details are in the private draft release.
     print('Game profile %s: %s (%s%s).' % (args.command, info['state'], info['stage'],

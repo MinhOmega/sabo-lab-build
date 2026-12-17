@@ -200,16 +200,77 @@ class CronTests(unittest.TestCase):
 
     def test_a_cron_pass_with_nothing_new_touches_no_checkout_and_no_release(self):
         out = io.StringIO()
-        with mock.patch.dict('os.environ', {'CODE': '', 'MODE': ''}), \
+        with mock.patch.dict('os.environ', {'CODE': '', 'MODE': '', 'EVENT': 'schedule'}), \
                 mock.patch.object(builder, 'ensure_private', lambda: None), \
                 mock.patch.object(builder, 'select_commit', lambda value: SHA), \
                 mock.patch.object(gp, 'discover', lambda root, sha: gp.inputs(env())), \
-                mock.patch.object(gp, 'handled', lambda value: 'inputs cached'), \
+                mock.patch.object(gp, 'handled', lambda value, sha='': 'inputs cached'), \
+                mock.patch.object(gp, 'backing_off', lambda: False), \
                 mock.patch.object(gp, 'Work', side_effect=AssertionError('no checkout')), \
                 mock.patch.object(gp, 'save_diagnostics', side_effect=AssertionError('no release')), \
                 contextlib.redirect_stdout(out):
             self.assertEqual(gp.main(['retarget', '--root', 'x']), 0)
         self.assertEqual(out.getvalue(), 'Game profile retarget: nothing new (inputs cached).\n')
+
+
+class CronGuardTests(unittest.TestCase):
+    def test_a_build_the_app_already_ships_stops_as_bundled_before_any_checkout(self):
+        value = gp.inputs(env(CODE='10561', NAME='1.5.61'))
+        listing = [{'name': 'FridaScript-arm64.js'}, {'name': 'arm64-1.5.61.json'}, {'name': 'x64-1.5.61.json'}, {'name': 'profiles'}]
+        stack, api = patched({r'/contents/apps/desktop/src-tauri/agent\?ref=a+$': listing})
+        with stack:
+            self.assertEqual(gp.handled(value, sha=SHA), 'bundled')
+        self.assertEqual(len(api.calls), 1, 'no release or branch lookup, no checkout')
+        newer = gp.inputs(env())
+        stack, _ = patched({r'/agent\?ref=': listing, r'/agent/profiles/1\.5\.62\?ref=': [{'name': 'x64.json'}]})
+        with stack:
+            self.assertEqual(gp.handled(newer, sha=SHA), 'profile exists')
+        missing = builder.SafeError('GitHub API request failed (HTTP 404); verify token scope/access.')
+        stack, _ = patched({r'/agent\?ref=': listing, r'/agent/profiles/': missing, r'/branches/': missing,
+                            r'/releases\?per_page': []})
+        with stack:
+            self.assertEqual(gp.handled(newer, sha=SHA), '')
+        forbidden = builder.SafeError('GitHub API request failed (HTTP 403); verify token scope/access.')
+        stack, _ = patched({r'/agent\?ref=': forbidden})
+        with stack, self.assertRaises(builder.SafeError):
+            gp.handled(newer, sha=SHA)
+
+    def test_failed_runs_back_off_four_per_six_hours(self):
+        now = gp.datetime.datetime(2026, 12, 17, 12, 0, tzinfo=gp.datetime.timezone.utc)
+        def runs(*times):
+            return {'workflow_runs': [{'created_at': '2026-12-17T%s:00:00Z' % t} for t in times]}
+        for times, expected in ((('11', '10', '09', '08'), True), (('11', '10', '09'), False),
+                                (('11', '10', '09', '05'), False)):
+            with mock.patch.object(gp.signed, 'public_api', lambda path, value=runs(*times): value):
+                self.assertEqual(gp.backing_off(now), expected, times)
+
+    def test_a_token_without_permission_ends_in_one_line_and_counts_as_a_failed_run(self):
+        out = io.StringIO()
+        forbidden = builder.SafeError('GitHub API request failed (HTTP 403); verify token scope/access.')
+        def deny():
+            raise forbidden
+        with mock.patch.dict('os.environ', {'CODE': '', 'MODE': '', 'EVENT': 'schedule'}), \
+                mock.patch.object(gp, 'backing_off', lambda: False), \
+                mock.patch.object(builder, 'ensure_private', deny), contextlib.redirect_stdout(out):
+            self.assertEqual(gp.main(['retarget', '--root', 'x']), 1, 'a failed run is what backing_off counts')
+        self.assertEqual(out.getvalue(), 'Game profile retarget: failed (GitHub API request failed (HTTP 403); verify token scope/access.).\n')
+        out = io.StringIO()
+        with mock.patch.dict('os.environ', {'CODE': '', 'MODE': '', 'EVENT': 'schedule'}), \
+                mock.patch.object(gp, 'backing_off', lambda: True), \
+                mock.patch.object(builder, 'ensure_private', side_effect=AssertionError('no private call while backing off')), \
+                contextlib.redirect_stdout(out):
+            self.assertEqual(gp.main(['retarget', '--root', 'x']), 0)
+        self.assertEqual(out.getvalue(), 'Game profile retarget: nothing new (backing off after failures).\n')
+
+    def test_an_unexpected_error_never_prints_a_traceback(self):
+        out, err = io.StringIO(), io.StringIO()
+        def boom(root):
+            raise ValueError('/home/runner/private/path secret-ish detail')
+        with mock.patch.dict('os.environ', {'CODE': '10562'}), mock.patch.object(gp, 'retarget', boom), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            self.assertEqual(gp.main(['retarget', '--root', 'x']), 1)
+        self.assertEqual(out.getvalue(), 'Game profile retarget: failed (ValueError).\n')
+        self.assertEqual(err.getvalue(), '')
 
 
 class WorkflowTests(unittest.TestCase):

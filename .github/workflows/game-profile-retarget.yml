@@ -31,6 +31,7 @@ on:
         default: ''
 permissions:
   contents: read
+  actions: read
 concurrency:
   group: game-profile-retarget
   cancel-in-progress: false
@@ -47,6 +48,7 @@ jobs:
       - name: Retarget (output stays private)
         env:
           SABO_PRIVATE_REPO_TOKEN: ${{ secrets.SABO_PRIVATE_REPO_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           EVENT: ${{ github.event_name }}
           MODE: ${{ inputs.mode }}
           CODE: ${{ inputs.versionCode }}
