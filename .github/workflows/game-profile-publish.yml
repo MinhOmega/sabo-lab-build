@@ -1,0 +1,59 @@
+name: Game profile publish
+# The private repository may not add workflows, so this polls its main for a new commit under
+# apps/desktop/src-tauri/agent/profiles/ without a publish record. The signing key exists only in the
+# game-profile-signing environment (deployment branch: main, no required reviewers: merging the
+# reviewed pull request is the human step) and only in the publish job. Output stays private.
+on:
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Private main commit to publish again (full SHA); empty = newest unpublished
+        type: string
+        default: ''
+permissions:
+  contents: read
+concurrency:
+  group: game-profile-publish
+  cancel-in-progress: false
+
+jobs:
+  detect:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.detect.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Find a new profile commit on private main
+        id: detect
+        env:
+          SABO_PRIVATE_REPO_TOKEN: ${{ secrets.SABO_PRIVATE_REPO_TOKEN }}
+          REQUESTED_SHA: ${{ inputs.sha }}
+        run: python scripts/game_profile.py detect
+
+  publish:
+    needs: detect
+    if: needs.detect.outputs.sha != ''
+    runs-on: ubuntu-24.04
+    environment: game-profile-signing
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Review, verify, sign and publish (output stays private)
+        env:
+          SABO_PRIVATE_REPO_TOKEN: ${{ secrets.SABO_PRIVATE_REPO_TOKEN }}
+          GAME_PROFILE_SIGNING_KEY: ${{ secrets.GAME_PROFILE_SIGNING_KEY }}
+          GAME_PROFILE_SIGNING_KID: ${{ vars.GAME_PROFILE_SIGNING_KID }}
+          GAME_PROFILE_WORKER_URL: ${{ vars.GAME_PROFILE_WORKER_URL }}
+          SHA: ${{ needs.detect.outputs.sha }}
+        run: python scripts/game_profile.py publish --root "$RUNNER_TEMP/sabo-game-profile" --sha "$SHA"
+      - name: Remove private source
+        if: always()
+        run: python -c 'import os,shutil; shutil.rmtree(os.path.join(os.environ["RUNNER_TEMP"],"sabo-game-profile"),ignore_errors=True)'
