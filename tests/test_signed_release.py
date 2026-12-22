@@ -273,6 +273,13 @@ class QuickVerificationTests(unittest.TestCase):
   self.assertEqual(len(calls),len(signed.STAGE_NAMES)-1);self.assertFalse(any('tauri' in c for c in calls))
   self.assertEqual(status['status'],'success');self.assertEqual(status['mode'],'quick');self.assertFalse(status['updaterSigned'])
   self.assertTrue(status['tag'].startswith('verify-quick-'));self.assertTrue(status['verificationOnly'])
+ def test_every_private_crate_is_tested_under_its_own_stage_name(self):
+  # 22/12/2026: task-api, transport and navigation tests never ran in CI.
+  calls,status=self.build('quick')
+  stage={'crates/%s/Cargo.toml'%crate:name for crate,name in [('sabo-core','core-tests'),('sabo-quests','quest-tests'),('sabo-routines','routine-tests'),('sabo-bootstrap','native-bootstrap-tests'),('sabo-task-api','task-api-tests'),('sabo-transport','transport-tests'),('sabo-navigation','navigation-tests')]}
+  self.assertEqual({arg for call in calls for arg in call if arg.startswith('crates/')},set(stage))
+  for manifest,name in stage.items():
+   self.assertIn(manifest,calls[signed.STAGE_NAMES.index(name)]);self.assertIn(name,[s['name'] for s in status['stages']])
  def test_quick_mode_cannot_produce_a_release_build(self):
   with tempfile.TemporaryDirectory() as d:
    with self.assertRaises(signed.builder.SafeError):signed.run_build(pathlib.Path(d),'macos',verification=False,mode='quick')

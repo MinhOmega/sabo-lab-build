@@ -5,7 +5,7 @@ import builder
 import build_runtime
 import macos_signing
 PUBLIC = 'MinhOmega/sabo-lab-build'
-STAGE_NAMES = ['test-contracts', 'assets', 'npm-install', 'frontend-build', 'frontend-tests', 'python-tests', 'core-tests', 'quest-tests', 'routine-tests', 'native-bootstrap-tests', 'desktop-tests', 'license-tests', 'release-config', 'signed-package']
+STAGE_NAMES = ['test-contracts', 'assets', 'npm-install', 'frontend-build', 'frontend-tests', 'python-tests', 'core-tests', 'quest-tests', 'routine-tests', 'native-bootstrap-tests', 'task-api-tests', 'transport-tests', 'navigation-tests', 'desktop-tests', 'license-tests', 'release-config', 'signed-package']
 MODES = ('full','quick')
 # Tauri downloads bundler tools (NSIS) from GitHub releases during packaging.
 # A 5xx there is transient: rerun only the bundle stage, never earlier stages.
@@ -129,6 +129,9 @@ def run_build(root,platform,verification=False,mode='full'):
         (source,['cargo','test','--locked','--manifest-path','crates/sabo-quests/Cargo.toml']),
         (source,['cargo','test','--locked','--manifest-path','crates/sabo-routines/Cargo.toml']),
         (source,['cargo','test','--locked','--manifest-path','crates/sabo-bootstrap/Cargo.toml']),
+        (source,['cargo','test','--locked','--manifest-path','crates/sabo-task-api/Cargo.toml']),
+        (source,['cargo','test','--locked','--manifest-path','crates/sabo-transport/Cargo.toml']),
+        (source,['cargo','test','--locked','--manifest-path','crates/sabo-navigation/Cargo.toml']),
         (source,['cargo','test','--locked','--manifest-path','apps/desktop/src-tauri/Cargo.toml','--lib']),
         (source,['cargo','test','--locked','--manifest-path','apps/desktop/src-tauri/Cargo.toml','--lib','--features','commercial-license','license::tests']),
         (source,[sys.executable,'scripts/prepare-app-release.py','--output',str(overlay)]),
