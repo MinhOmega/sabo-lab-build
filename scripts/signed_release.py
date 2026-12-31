@@ -25,13 +25,16 @@ def public_api(path,method='GET',data=None,allow_missing=False):
   if allow_missing and method=='GET' and e.code==404:return None
   raise builder.SafeError('Public release API failed (HTTP %s).'%e.code) from None
 
-def find_release(tag):
+def public_releases():
+ # Drafts are listed first, so published releases may start on a later page.
  for page in range(1,6):
   rows=public_api('/repos/'+PUBLIC+'/releases?per_page=100&page='+str(page))
-  for row in rows:
-   if row['tag_name']==tag:return row
-  if len(rows)<100:return None
+  yield from rows
+  if len(rows)<100:return
  raise builder.SafeError('Release lookup exceeded safe bound.')
+
+def find_release(tag):
+ return next((row for row in public_releases() if row['tag_name']==tag),None)
 
 def upload(release,path):
  key=os.environ['GH_TOKEN'];url='https://uploads.github.com/repos/'+PUBLIC+'/releases/'+str(release['id'])+'/assets?name='+urllib.parse.quote(path.name,safe='')
@@ -304,8 +307,7 @@ def finalize(tag):
  manifest={'version':version,'notes':'Sabo Lab '+version+' — license activation and signed updates.','pub_date':datetime.datetime.now(datetime.timezone.utc).isoformat().replace('+00:00','Z'),'platforms':platforms}
  # Build the anonymous bounded history before publishing, with no client PAT
  # or runtime GitHub API quota requirement.
- rows=public_api('/repos/'+PUBLIC+'/releases?per_page=100&page=1')
- history=release_history(release,rows)
+ history=release_history(release,public_releases())
  ensure_empty_release_tag(tag)
  history_path=pathlib.Path('history.json');builder.save_json(history_path,history);upload(release,history_path)
  path=pathlib.Path('latest.json');builder.save_json(path,manifest);upload(release,path)
